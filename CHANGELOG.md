@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Error scrubbing follows contract version 7. A long random string with no digit (a mixed-case or base64 key) now becomes `[token]`; it was sent as written. A long run with slashes is kept as a path only when it starts with `/` (`res://`, `user://`, `/Game/`) or is followed by a file extension (`.gd`); a secret shaped like `ab12cd/ef34gh/...` was kept. A name made of words (`_on_inventory_slot_gui_input`) is still kept; a single name part of 32 or more characters and a relative folder with no extension now become `[token]`.
+- Error scrubbing follows contract version 7. A long random string with no digit (a mixed-case, base64 or word-list key) now becomes `[token]`; it was sent as written. A long name made of words (`_on_inventory_slot_gui_input`) is kept only in a call or stack frame (before `(`) or after `.` or `::`. A long run with slashes is kept as a path only when it starts with `/` (`res://`, `user://`, `/Game/`), follows a `.` (a host name), or ends in a file extension of 1 to 6 letters or digits (`.gd`, `.umap`), and only when no folder looks like a random id (`abc123def456`, `autosave_20261128`); a secret shaped like `ab12cd/ef34gh/...` was kept. Scrubbing twice gives the same text.
 - Error severity is unchanged: `push_error()` and engine errors are `error`, `push_warning()` and shader messages `warning`. It is now the reference every Ravensight SDK matches.
 
 ## [0.7.0] - 2026-11-21

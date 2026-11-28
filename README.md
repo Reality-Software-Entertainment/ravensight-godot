@@ -430,10 +430,11 @@ hook and drops anything held at once.
 **What is never sent.** The SDK's own requests and log lines are never
 captured. Messages, stacks and the trail are scrubbed on the device before
 they are queued: email addresses become `[email]`, tokens, `gt_` keys and
-long random strings become `[token]` with or without a digit (a file path
-such as `res://addons/inventory2/slot.gd` or `Assets/Slot.cs` is kept, a
-long identifier made of words such as `_on_inventory_slot_pressed` is kept,
-and a relative folder with no file extension is not), IP addresses become `[ip]`, home
+long random strings become `[token]` with or without a digit. A file path
+such as `res://addons/inventory2/slot.gd` or `Assets/Slot.cs` is kept unless
+one of its folders looks like a random id; a long function name made of
+words such as `_on_inventory_slot_pressed` is kept in a stack frame or a
+call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, home
 folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment.
 
 **Bounded spend.** One captured error is one event on your usage meter.

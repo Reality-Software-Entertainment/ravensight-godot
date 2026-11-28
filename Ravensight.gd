@@ -2213,17 +2213,20 @@ func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String
 	return out + text.substr(at)
 
 ## A run of 32 or more base64 characters becomes [token] unless it is a
-## name or a path (contract version 7). Text is made of words when every
-## part between "_" or "-" is empty or a word part under 32 characters:
-## lowercase, CamelCase, or an acronym of 1 to 6 capitals or digits. A name
-## has no digit and no "/" and is made of words. A path has a "/", every
-## piece between slashes is empty or under 32 characters and made of words,
-## and it starts with "/" (res://, user://, /Game/) or is followed by "."
-## and a letter or digit (a file extension). A secret is a token with or
-## without a digit or slashes.
+## name or a path (contract version 7). A word part is lowercase under 32
+## characters, CamelCase of any length, or an acronym of 1 to 6 capitals or
+## digits; outside an acronym its digits are one run of at most 4 at its end
+## (slot2, Level2, 2026; not abc123def456). Text is made of words when every
+## part between "_" or "-" is empty or a word part. A name has no digit and
+## no "/", is made of words, and reads as code: followed by "(" or " (", or
+## right after "." or "::". A path has a "/", every piece between slashes is
+## made of words, and it starts with "/" (res://, user://, /Game/), comes
+## right after "." (a host: api.example.com/v1/...), or is followed by an
+## extension: "." and 1 to 6 letters or digits with none after them, or
+## ".[" (keeps a second scrub the same).
 func _scrub_long_runs(text: String) -> String:
 	if _long_run_rules.is_empty():
-		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$"]:
+		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.(?:[A-Za-z0-9]{1,6}(?![A-Za-z0-9])|\\[)"]:
 			var re := RegEx.new()
 			re.compile(pattern)
 			_long_run_rules.append(re)
@@ -2231,48 +2234,44 @@ func _scrub_long_runs(text: String) -> String:
 	var at := 0
 	for m in (_long_run_rules[0] as RegEx).search_all(text):
 		var run := m.get_string()
-		out += text.substr(at, m.get_start() - at)
-		out += run if _keep_long_run(run, text.substr(m.get_end(), 2)) else "[token]"
+		var start := m.get_start()
+		out += text.substr(at, start - at)
+		var before := text.substr(maxi(0, start - 2), mini(2, start))
+		out += run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]"
 		at = m.get_end()
 	return out + text.substr(at)
 
-## True for a name or a path; `after` is the text right after the run.
-func _keep_long_run(run: String, after: String) -> bool:
+## True for a name or a path; `before` is the two characters before the run,
+## `after` the eight after it.
+func _keep_long_run(run: String, before: String, after: String) -> bool:
 	if (_long_run_rules[1] as RegEx).search(run) == null:
-		return _is_words(run)
-	return _is_path_run(run, after)
+		var code := after.begins_with("(") or after.begins_with(" (") or before.ends_with(".") or before == "::"
+		return code and _is_words(run)
+	return _is_path_run(run, before, after)
 
-func _is_path_run(run: String, after: String) -> bool:
+func _is_path_run(run: String, before: String, after: String) -> bool:
 	if not run.contains("/"):
 		return false
-	var extension := after.length() == 2 and after[0] == "." and _is_ascii_alnum(after[1])
-	if not run.begins_with("/") and not extension:
+	var evidence := run.begins_with("/") or before.ends_with(".") or (_long_run_rules[6] as RegEx).search(after) != null
+	if not evidence:
 		return false
 	for piece in run.split("/"):
-		if piece.is_empty():
-			continue
-		if piece.length() >= 32 or not _is_words(piece):
+		if not _is_words(piece):
 			return false
 	return true
 
-## Every part between "_" or "-" is empty or a word part under 32 characters.
+## Every part between "_" or "-" is empty or a word part.
 func _is_words(text: String) -> bool:
 	for part in text.replace("-", "_").split("_"):
 		if part.is_empty():
 			continue
-		if part.length() >= 32:
-			return false
-		var word := false
-		for i in range(2, 5):
-			if (_long_run_rules[i] as RegEx).search(part) != null:
-				word = true
-				break
-		if not word:
+		if (_long_run_rules[4] as RegEx).search(part) != null:
+			continue
+		var lower := part.length() < 32 and (_long_run_rules[2] as RegEx).search(part) != null
+		var camel := (_long_run_rules[3] as RegEx).search(part) != null
+		if not (lower or camel) or (_long_run_rules[5] as RegEx).search(part) == null:
 			return false
 	return true
-
-func _is_ascii_alnum(ch: String) -> bool:
-	return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9")
 
 ## The message with its variable parts replaced, for the local dedupe key.
 func _message_template(message: String) -> String:

@@ -2049,6 +2049,7 @@ func test_shared_scrub_vectors() -> void:
 	var sdk := make()
 	for c in doc["cases"]:
 		eq(sdk._scrub(str(c["in"])), str(c["out"]), "vector '%s'" % c["name"])
+		eq(sdk._scrub(sdk._scrub(str(c["in"]))), sdk._scrub(str(c["in"])), "vector '%s' is idempotent" % c["name"])
 	sdk.free()
 
 func test_scrub_cuts_long_input_fast() -> void:
