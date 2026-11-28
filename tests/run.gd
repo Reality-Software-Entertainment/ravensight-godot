@@ -2043,7 +2043,8 @@ func test_printed_lines_never_evict_errors() -> void:
 ## docs/errors/scrub-vectors.json: the server and every SDK must agree.
 func test_shared_scrub_vectors() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
-	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() > 0, "the fixture loads")
+	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() >= 70, "the fixture loads with at least 70 cases")
+	check(doc is Dictionary and int(doc.get("version", 0)) == 7, "the fixture is contract version 7")
 	if not doc is Dictionary:
 		return
 	var sdk := make()

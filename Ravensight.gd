@@ -2159,21 +2159,22 @@ func _first_captured_error_index() -> int:
 func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 	if _scrub_rules.is_empty():
 		var rules := [
-			# A URL loses any user:password@, then its query and fragment.
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#@]*@", "$1"],
+			# In the server's order. A URL loses any user:password@ (up to the
+			# last "@" before the path), then its query and fragment.
+			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#]*@", "$1"],
 			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s?#]*)[?#][^\\s]*", "$1"],
-			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
 			["(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]+", "[token]"],
 			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]"],
 			["\\bgt_[A-Za-z0-9_]+", "[token]"],
+			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
+			# A home folder is the whole segment up to the next slash, quote,
+			# <, >, ':' or end of line, spaces included, possibly empty.
+			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~"],
+			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~"],
 			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]"],
 			# IPv6: the full eight groups, or a compressed form with "::". A
 			# match needs a digit, so a C++ scope such as Face::Add stays.
 			["ipv6:(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}\\b|(?<![\\w:])::1\\b", "[ip]"],
-			# A home folder is the whole segment up to the next slash, quote,
-			# <, >, ':' or end of line, spaces included (contract 5).
-			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]+", "~"],
-			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]+", "~"],
 			# Long base64 or hex runs last, in the server's order: see
 			# _scrub_long_runs().
 			["", ""],
