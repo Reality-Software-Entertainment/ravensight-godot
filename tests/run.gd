@@ -315,7 +315,7 @@ func test_api_base_forms() -> void:
 	eq(fresh.api_url, "https://api.ravensight.io", "default api_url is the bare host")
 	eq(Fake.REQUEST_TIMEOUT_SECONDS, 15.0, "request timeout")
 	eq(fresh.max_queue_size, 500, "default queue cap")
-	eq(Fake.VERSION, "0.7.0", "version constant")
+	eq(Fake.VERSION, "0.7.1", "version constant")
 	var plain: Node = load("res://Ravensight.gd").new()
 	eq(plain.ingest_key, "", "default ingest_key is empty")
 	eq(plain.consent, "opt_out", "default consent")
@@ -1239,7 +1239,7 @@ func test_session_request_carries_sdk() -> void:
 	var sdk := start()
 	sdk.answer(200, {"trackingEnabled": true})
 	var body = JSON.parse_string(sdk.requests[1]["body"])
-	eq(body["sdk"], "godot/0.7.0", "sdk name and version on session create")
+	eq(body["sdk"], "godot/0.7.1", "sdk name and version on session create")
 
 func test_track_purchase_properties() -> void:
 	var sdk := start()
@@ -2053,15 +2053,15 @@ func test_shared_scrub_vectors() -> void:
 
 func test_scrub_cuts_long_input_fast() -> void:
 	var sdk := make()
-	for blob in ["a1/".repeat(66667), "1:".repeat(100000), "x@".repeat(100000), "https://u:p@".repeat(20000)]:
+	for blob in ["a1/".repeat(66667), "a".repeat(200000), "/ab1".repeat(50000), "a/b.c".repeat(40000), "1:".repeat(100000), "x@".repeat(100000), "https://u:p@".repeat(20000)]:
 		var started := Time.get_ticks_msec()
 		var out := sdk._scrub(blob, MAX_STACK)
 		var took := Time.get_ticks_msec() - started
 		check(took < 1000, "200,000 characters scrub fast (%d ms)" % took)
 		check(out.length() <= MAX_STACK, "the result is cut to the limit")
-	eq(sdk._scrub("m".repeat(500), 200).length(), 200, "cut to the field limit after scrubbing")
+	eq(sdk._scrub("m ".repeat(250), 200).length(), 200, "cut to the field limit after scrubbing")
 	# Cut to 4 times the limit before scrubbing: a token past it is never read.
-	eq(sdk._scrub("ok " + "x".repeat(900) + " gt_live_abc", 200), "ok " + "x".repeat(197), "input past 4 times the limit is dropped first")
+	eq(sdk._scrub("ok " + "x ".repeat(450) + " gt_live_abc", 200), "ok " + "x ".repeat(98) + "x", "input past 4 times the limit is dropped first")
 	sdk.free()
 
 const MAX_STACK := 2000
