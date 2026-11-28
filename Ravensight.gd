@@ -2213,20 +2213,22 @@ func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String
 	return out + text.substr(at)
 
 ## A run of 32 or more base64 characters becomes [token] unless it is a
-## name or a path (contract version 7). A word part is lowercase under 32
-## characters, CamelCase of any length, or an acronym of 1 to 6 capitals or
-## digits; outside an acronym its digits are one run of at most 4 at its end
-## (slot2, Level2, 2026; not abc123def456). Text is made of words when every
-## part between "_" or "-" is empty or a word part. A name has no digit and
-## no "/", is made of words, and reads as code: followed by "(" or " (", or
-## right after "." or "::". A path has a "/", every piece between slashes is
-## made of words, and it starts with "/" (res://, user://, /Game/), comes
-## right after "." (a host: api.example.com/v1/...), or is followed by an
-## extension: "." and 1 to 6 letters or digits with none after them, or
-## ".[" (keeps a second scrub the same).
+## name or a path (contract version 7, ported from the server's
+## errorScrub.js). Scrubbing wins on doubt. A word part is lowercase,
+## CamelCase or an acronym of 1 to 6 capitals or digits, always under 32
+## characters; its digits are one run of at most 4 at its end, and an
+## all-caps part with a letter and a digit is at most 3 characters (slot2,
+## Level2, 2026, UE5; not abc123def456 or AB12). Text is made of words when
+## every part between "_" or "-" is empty or a word part. A name has no
+## digit and no "/", is made of words, and reads as code: followed by "("
+## or " (", or right after "." or "::". A path has a "/", every piece
+## between slashes is empty or under 32 characters and made of words, and
+## it starts with "/" (res://, user://, /Game/) or is followed by a real
+## extension: "." and 1 to 6 letters or digits, then the end or a character
+## outside the run alphabet.
 func _scrub_long_runs(text: String) -> String:
 	if _long_run_rules.is_empty():
-		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.(?:[A-Za-z0-9]{1,6}(?![A-Za-z0-9])|\\[)"]:
+		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
 			var re := RegEx.new()
 			re.compile(pattern)
 			_long_run_rules.append(re)
@@ -2247,16 +2249,17 @@ func _keep_long_run(run: String, before: String, after: String) -> bool:
 	if (_long_run_rules[1] as RegEx).search(run) == null:
 		var code := after.begins_with("(") or after.begins_with(" (") or before.ends_with(".") or before == "::"
 		return code and _is_words(run)
-	return _is_path_run(run, before, after)
+	return _is_path_run(run, after)
 
-func _is_path_run(run: String, before: String, after: String) -> bool:
+func _is_path_run(run: String, after: String) -> bool:
 	if not run.contains("/"):
 		return false
-	var evidence := run.begins_with("/") or before.ends_with(".") or (_long_run_rules[6] as RegEx).search(after) != null
-	if not evidence:
+	if not run.begins_with("/") and (_long_run_rules[6] as RegEx).search(after) == null:
 		return false
 	for piece in run.split("/"):
-		if not _is_words(piece):
+		if piece.is_empty():
+			continue
+		if piece.length() >= 32 or not _is_words(piece):
 			return false
 	return true
 
@@ -2265,11 +2268,12 @@ func _is_words(text: String) -> bool:
 	for part in text.replace("-", "_").split("_"):
 		if part.is_empty():
 			continue
-		if (_long_run_rules[4] as RegEx).search(part) != null:
-			continue
-		var lower := part.length() < 32 and (_long_run_rules[2] as RegEx).search(part) != null
-		var camel := (_long_run_rules[3] as RegEx).search(part) != null
-		if not (lower or camel) or (_long_run_rules[5] as RegEx).search(part) == null:
+		if part.length() >= 32 or (_long_run_rules[5] as RegEx).search(part) == null:
+			return false
+		var acronym := (_long_run_rules[4] as RegEx).search(part) != null
+		if acronym and part.length() > 3 and (_long_run_rules[7] as RegEx).search(part) != null and (_long_run_rules[8] as RegEx).search(part) != null:
+			return false
+		if not (acronym or (_long_run_rules[2] as RegEx).search(part) != null or (_long_run_rules[3] as RegEx).search(part) != null):
 			return false
 	return true
 
