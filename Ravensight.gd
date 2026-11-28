@@ -2166,8 +2166,6 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			["(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]+", "[token]"],
 			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]"],
 			["\\bgt_[A-Za-z0-9_]+", "[token]"],
-			# Long base64 or hex runs: see _scrub_long_runs(), between these.
-			["", ""],
 			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]"],
 			# IPv6: the full eight groups, or a compressed form with "::". A
 			# match needs a digit, so a C++ scope such as Face::Add stays.
@@ -2176,6 +2174,9 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			# <, >, ':' or end of line, spaces included (contract 5).
 			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]+", "~"],
 			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]+", "~"],
+			# Long base64 or hex runs last, in the server's order: see
+			# _scrub_long_runs().
+			["", ""],
 		]
 		for r in rules:
 			var re := RegEx.new()
@@ -2247,9 +2248,18 @@ func _scrub_long_runs(text: String) -> String:
 ## `after` the eight after it.
 func _keep_long_run(run: String, before: String, after: String) -> bool:
 	if (_long_run_rules[1] as RegEx).search(run) == null:
-		var code := after.begins_with("(") or after.begins_with(" (") or before.ends_with(".") or before == "::"
+		var code := _call_after(after, 0) or (after.begins_with(" ") and _call_after(after, 1)) or before.ends_with(".") or before == "::"
 		return code and _is_words(run)
 	return _is_path_run(run, after)
+
+## A "(" at `at` that no combining mark follows (a mark fails closed).
+func _call_after(after: String, at: int) -> bool:
+	if after.length() <= at or after[at] != "(":
+		return false
+	if after.length() <= at + 1:
+		return true
+	var c := after.unicode_at(at + 1)
+	return not ((c >= 0x0300 and c <= 0x036F) or (c >= 0x1AB0 and c <= 0x1AFF) or (c >= 0x1DC0 and c <= 0x1DFF) or (c >= 0x20D0 and c <= 0x20FF) or (c >= 0xFE20 and c <= 0xFE2F))
 
 func _is_path_run(run: String, after: String) -> bool:
 	if not run.contains("/"):
@@ -2259,15 +2269,18 @@ func _is_path_run(run: String, after: String) -> bool:
 	for piece in run.split("/"):
 		if piece.is_empty():
 			continue
-		if piece.length() >= 32 or not _is_words(piece):
+		if piece.length() >= 32 or not _is_words(piece, false):
 			return false
 	return true
 
-## Every part between "_" or "-" is empty or a word part.
-func _is_words(text: String) -> bool:
+## Every part between "_" or "-" is a word part; an empty part is allowed
+## only in a name (`allow_empty`), never in a path piece.
+func _is_words(text: String, allow_empty: bool = true) -> bool:
 	for part in text.replace("-", "_").split("_"):
 		if part.is_empty():
-			continue
+			if allow_empty:
+				continue
+			return false
 		if part.length() >= 32 or (_long_run_rules[5] as RegEx).search(part) == null:
 			return false
 		var acronym := (_long_run_rules[4] as RegEx).search(part) != null
