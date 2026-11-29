@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.2] - 2026-11-29
+
+### Fixed
+
+- Error scrubbing follows contract version 8. A URL joined to the word before it (`x_https://...`, `9https://...`, `éhttps://...`) now loses its query and fragment; it was sent with them. A query keeps going through `(` and `)`. Short IPv6 forms that end in an IPv4 address (`::ffff:1.2.3.4`, `::1.2.3.4`, `::ffff:c0a8:114`) become one `[ip]`; `::ffff:` was left in front. An IPv6 address written in full with no digit becomes `[ip]` as on the server, and `Bearer` matching follows the server exactly. Every scrub rule now runs in time linear in its input: an email-shaped run (`a.a.a...`) of 100,000 characters took 18 seconds and now takes milliseconds. The tests run every case in the shared vectors file, including its timing cases.
+
 ## [0.7.1] - 2026-11-28
 
 ### Fixed

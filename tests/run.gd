@@ -126,6 +126,7 @@ func _run() -> void:
 		"test_printed_lines_never_evict_errors",
 		"test_shared_scrub_vectors",
 		"test_scrub_cuts_long_input_fast",
+		"test_shared_scrub_timing",
 		"test_event_timestamps_are_milliseconds",
 		"test_cold_launch_marker_in_milliseconds",
 		"test_error_rule_1_gameplay_before_captures",
@@ -315,7 +316,7 @@ func test_api_base_forms() -> void:
 	eq(fresh.api_url, "https://api.ravensight.io", "default api_url is the bare host")
 	eq(Fake.REQUEST_TIMEOUT_SECONDS, 15.0, "request timeout")
 	eq(fresh.max_queue_size, 500, "default queue cap")
-	eq(Fake.VERSION, "0.7.1", "version constant")
+	eq(Fake.VERSION, "0.7.2", "version constant")
 	var plain: Node = load("res://Ravensight.gd").new()
 	eq(plain.ingest_key, "", "default ingest_key is empty")
 	eq(plain.consent, "opt_out", "default consent")
@@ -1239,7 +1240,7 @@ func test_session_request_carries_sdk() -> void:
 	var sdk := start()
 	sdk.answer(200, {"trackingEnabled": true})
 	var body = JSON.parse_string(sdk.requests[1]["body"])
-	eq(body["sdk"], "godot/0.7.1", "sdk name and version on session create")
+	eq(body["sdk"], "godot/0.7.2", "sdk name and version on session create")
 
 func test_track_purchase_properties() -> void:
 	var sdk := start()
@@ -2044,7 +2045,7 @@ func test_printed_lines_never_evict_errors() -> void:
 func test_shared_scrub_vectors() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
 	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() >= 70, "the fixture loads with at least 70 cases")
-	check(doc is Dictionary and int(doc.get("version", 0)) == 7, "the fixture is contract version 7")
+	check(doc is Dictionary and int(doc.get("version", 0)) == 8, "the fixture is contract version 8")
 	if not doc is Dictionary:
 		return
 	var sdk := make()
@@ -2067,6 +2068,33 @@ func test_scrub_cuts_long_input_fast() -> void:
 	sdk.free()
 
 const MAX_STACK := 2000
+
+## Contract version 8: every rule is linear. Each `timing` case in the shared
+## vectors file is scrubbed whole (no cut) within its time limit. The length
+## is counted in UTF-16 code units, like the server.
+func test_shared_scrub_timing() -> void:
+	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
+	check(doc is Dictionary and doc.get("timing") is Dictionary and doc["timing"].get("cases") is Array and doc["timing"]["cases"].size() >= 30, "the fixture has the timing cases")
+	if not (doc is Dictionary and doc.get("timing") is Dictionary):
+		return
+	var timing: Dictionary = doc["timing"]
+	var length := int(timing["length"])
+	var max_ms := int(timing["max_ms"])
+	var sdk := make()
+	for c in timing["cases"]:
+		var unit := str(c["repeat"])
+		var units := 0
+		for i in unit.length():
+			units += 2 if unit.unicode_at(i) > 0xFFFF else 1
+		var input := str(c["prefix"]) + unit.repeat(ceili(float(length) / units)) + str(c["suffix"])
+		var started := Time.get_ticks_msec()
+		var out := sdk._scrub(input, input.length() + 16)
+		var took := Time.get_ticks_msec() - started
+		check(took < max_ms, "timing '%s' scrubs in %d ms (limit %d)" % [c["name"], took, max_ms])
+		if OS.get_environment("SCRUB_TIMING_LOG") != "":
+			print("timing %s %d ms" % [c["name"], took])
+		check(out is String, "timing '%s' returns text" % c["name"])
+	sdk.free()
 
 # --- delivery contract: persisted queue, origin, signing, gzip, refusals -------
 

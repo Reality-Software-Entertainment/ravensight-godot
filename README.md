@@ -313,6 +313,7 @@ key and none of these options.
 | 0.6.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `track_event_at()` sends positions as `rs_x` and `rs_y` for Level heatmaps. |
 | 0.7.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `identify()` and `reset_identity()`. Needs the API's identify support (`POST /identify` and `identify.salt` on the session answer); an API without it gets no identify request. Campaign links: `campaignLink` on the session, which an API without campaign links ignores. |
 | 0.7.1 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 7: long secrets with no digit, and slashed secrets shaped like paths, become `[token]`. |
+| 0.7.2 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 8: a URL joined to the word before it loses its query, short IPv6 forms become `[ip]`, and every scrub rule runs in linear time. |
 
 ## Levels and deaths
 
@@ -434,8 +435,10 @@ long random strings become `[token]` with or without a digit. A file path
 such as `res://addons/inventory2/slot.gd` or `Assets/Slot.cs` is kept unless
 one of its folders looks like a random id; a long function name made of
 words such as `_on_inventory_slot_pressed` is kept in a stack frame or a
-call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, home
-folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment.
+call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, IPv6
+short forms included (`::1`, `fe80::1`, `::ffff:1.2.3.4`), home
+folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment,
+even when it is joined to the word before it.
 
 **Bounded spend.** One captured error is one event on your usage meter.
 Each session captures at most 30 errors, 3 of the same error (same type,

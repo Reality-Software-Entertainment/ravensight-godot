@@ -14,7 +14,7 @@
 extends Node
 
 ## The SDK version. Bumped with every tagged release.
-const VERSION := "0.7.1"
+const VERSION := "0.7.2"
 
 ## --- Signals -------------------------------------------------------------
 
@@ -2154,65 +2154,75 @@ func _first_captured_error_index() -> int:
 	return -1
 
 ## The contract's scrub, applied on the device before anything is queued.
-## The input is cut to 4 times `limit` first (some rules are slow on long
-## input) and the result to `limit`.
+## The input is cut to 4 times `limit` first (a huge log line never costs
+## more than a bounded scrub) and the result to `limit`. Contract version 8:
+## every rule is linear in its input.
 func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 	if _scrub_rules.is_empty():
+		# The server's \s (JavaScript's white space), so a URL ends where the
+		# server's does. Godot's RegEx \b and \d are ASCII, like the server's.
+		var ws := "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
+		# The URL scheme is the whole word before "://", from a word boundary
+		# where every character outside ASCII is a word character (contract
+		# version 8), so 1.https://, x_https:// and éhttps:// are URLs too.
+		var scheme := "A-Za-z0-9_+.\\-\\x{80}-\\x{10FFFF}"
 		var rules := [
 			# In the server's order. A URL loses any user:password@ (up to the
-			# last "@" before the path), then its query and fragment.
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#]*@", "$1"],
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s?#]*)[?#][^\\s]*", "$1"],
-			["(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]+", "[token]"],
-			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]"],
-			["\\bgt_[A-Za-z0-9_]+", "[token]"],
-			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
+			# last "@" before the path), its query and its fragment; a "(" does
+			# not end the query.
+			["(?<![" + scheme + "])([" + scheme + "]+://)(?:[^" + ws + "/?#'\"<>]*@)?([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
+			["(?i)\\bBearer[" + ws + "]+[A-Za-z0-9\\-._~+/]+=*", "[token]", 0],
+			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]", 0],
+			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
+			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
 			# A home folder is the whole segment up to the next slash, quote,
 			# <, >, ':' or end of line, spaces included, possibly empty.
-			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~"],
-			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~"],
-			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]"],
-			# IPv6: the full eight groups, or a compressed form with "::". A
-			# match needs a digit, so a C++ scope such as Face::Add stays.
-			["ipv6:(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}\\b|(?<![\\w:])::1\\b", "[ip]"],
+			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
+			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~", 0],
+			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]", 0],
+			["(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b", "[ip]", 0],
+			# A compressed IPv6 address needs a digit, so a C++ scope such as
+			# Face::Add stays; one that ends in an IPv4 address (already [ip]
+			# here, as in ::ffff:1.2.3.4) is one address.
+			["(?i)(?:\\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\\b)?(?::?\\[ip\\])?", "[ip]", 1],
 			# Long base64 or hex runs last, in the server's order: see
 			# _scrub_long_runs().
-			["", ""],
+			["", "", 2],
 		]
 		for r in rules:
 			var re := RegEx.new()
-			var pattern: String = r[0]
-			var needs_digit := pattern.begins_with("ipv6:")
-			if needs_digit:
-				pattern = pattern.substr(5)
-			if not pattern.is_empty():
-				re.compile(pattern)
-			_scrub_rules.append([re, r[1], needs_digit])
+			if not str(r[0]).is_empty():
+				re.compile(r[0])
+			_scrub_rules.append([re, r[1], r[2]])
 	var out := text.substr(0, limit * 4)
 	for rule in _scrub_rules:
-		if rule[1] == "":
-			out = _scrub_long_runs(out)
-		elif rule[2]:
-			out = _replace_with_digit(out, rule[0], rule[1])
-		else:
-			out = (rule[0] as RegEx).sub(out, rule[1], true)
+		match rule[2]:
+			2:
+				out = _scrub_long_runs(out)
+			1:
+				out = _replace_ipv6(out, rule[0])
+			_:
+				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
 
-## Replaces each match of `re` that contains a digit.
-func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String:
-	var out := ""
+## Replaces each compressed IPv6 match that contains a digit or ends in
+## [ip] (an IPv4 address already scrubbed) with [ip].
+func _replace_ipv6(text: String, re: RegEx) -> String:
+	var parts := PackedStringArray()
 	var at := 0
 	for m in re.search_all(text):
 		var hit := m.get_string()
-		out += text.substr(at, m.get_start() - at)
-		var has_digit := false
-		for ch in hit:
-			if ch >= "0" and ch <= "9":
-				has_digit = true
-				break
-		out += replacement if has_digit else hit
+		parts.append(text.substr(at, m.get_start() - at))
+		var keep := not hit.ends_with("[ip]")
+		if keep:
+			for ch in hit:
+				if ch >= "0" and ch <= "9":
+					keep = false
+					break
+		parts.append(hit if keep else "[ip]")
 		at = m.get_end()
-	return out + text.substr(at)
+	parts.append(text.substr(at))
+	return "".join(parts)
 
 ## A run of 32 or more base64 characters becomes [token] unless it is a
 ## name or a path (contract version 7, ported from the server's
@@ -2230,20 +2240,21 @@ func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String
 ## outside the run alphabet.
 func _scrub_long_runs(text: String) -> String:
 	if _long_run_rules.is_empty():
-		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
+		for pattern in ["(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
 			var re := RegEx.new()
 			re.compile(pattern)
 			_long_run_rules.append(re)
-	var out := ""
+	var parts := PackedStringArray()
 	var at := 0
 	for m in (_long_run_rules[0] as RegEx).search_all(text):
 		var run := m.get_string()
 		var start := m.get_start()
-		out += text.substr(at, start - at)
+		parts.append(text.substr(at, start - at))
 		var before := text.substr(maxi(0, start - 2), mini(2, start))
-		out += run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]"
+		parts.append(run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]")
 		at = m.get_end()
-	return out + text.substr(at)
+	parts.append(text.substr(at))
+	return "".join(parts)
 
 ## True for a name or a path; `before` is the two characters before the run,
 ## `after` the eight after it.
