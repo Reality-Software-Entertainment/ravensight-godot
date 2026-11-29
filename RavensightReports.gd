@@ -69,8 +69,58 @@ func _request(method: HTTPClient.Method, path: String, data: Dictionary = {}) ->
 		return {"error": parsed.get("error", "Could not submit report.")}
 	return parsed
 
+## Upload host check, version 1. The screenshot form is posted only to an
+## address that passes upload_url_allowed(), checked before any connection is
+## opened; a refused address sends nothing. The request never follows a
+## redirect (see _new_http_request() in Ravensight.gd).
+const UPLOAD_URL_MAX_LENGTH := 8192
+const UPLOAD_HOSTS := ["files.ravensight.io"]
+## The storage hosts the API signs for today, kept until our own files host is
+## switched on; see the platform's files domain plan. Each is the lower-case
+## hex SHA-256 of the host name in lower case.
+const LEGACY_UPLOAD_HOST_SHA256 := [
+	"122a74a5f5c4b2117d5164b9ee95b65acdcf84a07cd7f61f9c7866e77dce5d3b",
+	"06c38eaa529f42579c9f1c736ab9dedcb576ed537a927fc107ba49db7ba6e5b6",
+	"d6659f726f4a58691c4004f477056bc8ea49bbc3a2e5215b7fea69cb0224a649",
+]
+
+## True when `url` may receive a screenshot upload: 1 to 8192 printable ASCII
+## characters with no "@", backslash or "#", starting with exactly "https://", and a
+## host (up to the first "/" or the end) of only letters, digits, "." and "-"
+## that, in lower case, is one of `allowed_hosts` or whose SHA-256 is one of
+## `legacy_sha256`. Pure, so it is tested without the network.
+static func upload_url_allowed(url: Variant, allowed_hosts: Array = UPLOAD_HOSTS, legacy_sha256: Array = LEGACY_UPLOAD_HOST_SHA256) -> bool:
+	if not url is String:
+		return false
+	var text: String = url
+	if text.length() < 1 or text.length() > UPLOAD_URL_MAX_LENGTH:
+		return false
+	for i in text.length():
+		var c := text.unicode_at(i)
+		if c < 0x21 or c > 0x7E or c == 0x40 or c == 0x5C or c == 0x23:
+			return false
+	if not text.begins_with("https://"):
+		return false
+	var rest := text.substr(8)
+	var slash := rest.find("/")
+	var host := rest if slash < 0 else rest.substr(0, slash)
+	if host.is_empty():
+		return false
+	for i in host.length():
+		var c := host.unicode_at(i)
+		var letter := (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+		if not (letter or (c >= 0x30 and c <= 0x39) or c == 0x2E or c == 0x2D):
+			return false
+	var lower := host.to_lower()
+	if allowed_hosts.has(lower):
+		return true
+	var hashing := HashingContext.new()
+	hashing.start(HashingContext.HASH_SHA256)
+	hashing.update(lower.to_ascii_buffer())
+	return legacy_sha256.has(hashing.finish().hex_encode())
+
 func _upload(form: Dictionary, bytes: PackedByteArray) -> bool:
-	if not _scope_ok() or not str(form.get("url", "")).begins_with("https://") or not form.get("fields") is Dictionary:
+	if not _scope_ok() or not upload_url_allowed(form.get("url")) or not form.get("fields") is Dictionary:
 		return false
 	var boundary := "ravensight" + Crypto.new().generate_random_bytes(12).hex_encode()
 	var body := PackedByteArray()

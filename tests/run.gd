@@ -24,6 +24,12 @@ func _run() -> void:
 	var tests := [
 		"test_report_screenshot_retry",
 		"test_report_rejects_unsafe_storage",
+		"test_upload_host_vectors",
+		"test_upload_host_length_limit",
+		"test_upload_host_built_in_lists",
+		"test_report_refused_upload_host_sends_nothing",
+		"test_report_upload_redirect_is_a_failure",
+		"test_requests_never_follow_redirects",
 		"test_config_cache_and_exposure",
 		"test_config_scope_and_consent",
 		"test_config_invalid_and_stale",
@@ -1576,7 +1582,7 @@ func test_report_screenshot_retry() -> void:
 	var payload = JSON.parse_string(original)
 	check(payload.image and payload.bytes > 0 and payload.sha256.length() == 64, "image metadata before reservation")
 	sdk.answer(201, {"id": "submission", "status": "pending"})
-	sdk.answer(200, {"url": "https://storage.example/upload", "fields": {"key": "image", "policy": "signed"}})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image", "policy": "signed"}})
 	var upload: Dictionary = sdk.unanswered()[0]
 	eq(upload.headers.size(), 1, "storage only has multipart content type")
 	check(upload.body is PackedByteArray, "storage uses binary multipart")
@@ -1584,7 +1590,7 @@ func test_report_screenshot_retry() -> void:
 	reports.retry_report()
 	eq(sdk.unanswered()[0].body, original, "retry preserves client ID timestamp hash and body")
 	sdk.answer(201, {"id": "submission", "status": "pending"})
-	sdk.answer(200, {"url": "https://storage.example/upload", "fields": {"key": "image"}})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image"}})
 	sdk.answer(204, {})
 	eq(sdk.unanswered()[0].path, "/reports/submission/finalize", "successful upload is finalized")
 	sdk.answer(200, {"status": "complete", "reportId": "report"})
@@ -1605,6 +1611,87 @@ func test_report_rejects_unsafe_storage() -> void:
 	reports.retry_report()
 	eq(sdk.unanswered().size(), 0, "retry cannot rebind to another session")
 	eq(failures.size(), 2, "scope change surfaced")
+
+## tests/upload-host-vectors.json is copied unchanged from the platform repo's
+## docs/files-domain/upload-host-vectors.json (upload host check, version 1).
+func _upload_vectors() -> Dictionary:
+	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/upload-host-vectors.json"))
+	return doc if doc is Dictionary else {}
+
+func test_upload_host_vectors() -> void:
+	var doc := _upload_vectors()
+	check(int(doc.get("version", 0)) == 1, "the fixture is check version 1")
+	check(doc.get("cases") is Array and doc["cases"].size() >= 40, "the fixture loads with its cases")
+	if not doc.get("cases") is Array:
+		return
+	var reports = load("res://RavensightReports.gd")
+	var legacy := [str(doc["testLegacyHostSha256"])]
+	for c in doc["cases"]:
+		eq(reports.upload_url_allowed(c["url"], doc["allowedHosts"], legacy), bool(c["ok"]), "vector '%s'" % c["name"])
+
+func test_upload_host_length_limit() -> void:
+	var doc := _upload_vectors()
+	var reports = load("res://RavensightReports.gd")
+	var limit := int(doc.get("maxLength", 0))
+	eq(limit, 8192, "the fixture names the length limit")
+	var prefix := "https://files.ravensight.io/"
+	var at_limit := prefix + "a".repeat(limit - prefix.length())
+	eq(at_limit.length(), limit, "the long address is exactly the limit")
+	check(reports.upload_url_allowed(at_limit), "an address of exactly the limit is allowed")
+	check(not reports.upload_url_allowed(at_limit + "a"), "one character over the limit is refused")
+	check(not reports.upload_url_allowed(null), "a missing address is refused")
+	check(not reports.upload_url_allowed(42), "an address that is not text is refused")
+
+func test_upload_host_built_in_lists() -> void:
+	var doc := _upload_vectors()
+	var reports = load("res://RavensightReports.gd")
+	eq(reports.UPLOAD_HOSTS, doc.get("allowedHosts"), "built-in allowed hosts match the fixture")
+	eq(reports.LEGACY_UPLOAD_HOST_SHA256, doc.get("legacyHostSha256"), "built-in legacy digests match the fixture")
+	check(reports.upload_url_allowed("https://files.ravensight.io/reports/"), "the defaults allow our host")
+	check(not reports.upload_url_allowed("https://" + str(doc.get("testLegacyHost", "")) + "/"), "the test legacy host is not built in")
+
+## A grant naming a host outside the check: the storage request is never made
+## and the existing upload failure is reported.
+func test_report_refused_upload_host_sends_nothing() -> void:
+	for url in ["https://files.ravensight.io.example.com/upload", "https://example.com@files.ravensight.io/", "https://storage.example/upload"]:
+		var sdk := started_with_session()
+		var reports = load("res://RavensightReports.gd").new()
+		sdk.add_child(reports)
+		var failures: Array = []
+		reports.report_failed.connect(func(reason): failures.append(reason))
+		reports.submit_report("Broken door", Image.create(2, 2, false, Image.FORMAT_RGB8))
+		sdk.answer(201, {"id": "submission", "status": "pending"})
+		var before := sdk.requests.size()
+		sdk.answer(200, {"url": url, "fields": {"key": "image"}})
+		eq(sdk.requests.size(), before, "no storage request for %s" % url)
+		eq(sdk.unanswered().size(), 0, "nothing waiting for %s" % url)
+		eq(failures, ["Screenshot upload failed. Retry or send text only."], "the upload failure is surfaced for %s" % url)
+		root.remove_child(sdk)
+		sdk.free()
+
+## A 3xx answer to the storage form is a failed upload, never finalized.
+func test_report_upload_redirect_is_a_failure() -> void:
+	var sdk := started_with_session()
+	var reports = load("res://RavensightReports.gd").new()
+	sdk.add_child(reports)
+	var failures: Array = []
+	reports.report_failed.connect(func(reason): failures.append(reason))
+	reports.submit_report("Broken door", Image.create(2, 2, false, Image.FORMAT_RGB8))
+	sdk.answer(201, {"id": "submission", "status": "pending"})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image"}})
+	var before := sdk.requests.size()
+	sdk.answer(302, "", ["Location: https://example.com/elsewhere"])
+	eq(sdk.requests.size(), before, "the redirect is not followed and nothing is finalized")
+	eq(failures, ["Screenshot upload failed. Retry or send text only."], "a redirect is a failed upload")
+
+## Every request, the storage upload included, is made by an HTTPRequest that
+## follows no redirect.
+func test_requests_never_follow_redirects() -> void:
+	var sdk := make()
+	var http: HTTPRequest = sdk._new_http_request()
+	eq(http.max_redirects, 0, "redirects are never followed")
+	http.free()
+	sdk.free()
 
 # --- automatic error capture ----------------------------------------------------
 

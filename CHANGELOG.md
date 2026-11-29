@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with the usual upload failure. Uploads never follow a redirect.
+
 ## [0.7.1] - 2026-11-28
 
 ### Fixed

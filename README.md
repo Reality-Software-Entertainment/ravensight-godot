@@ -738,7 +738,10 @@ $Ravensight/Reports.retry_report()
 Images are copied, resized to at most 1600 pixels on the longest edge and encoded
 as JPEG below 1,000,000 bytes. Redact private content before submission. The
 server also validates and sanitizes images. Uploads use a presigned HTTPS form;
-no SDK key or session token is sent to storage. The helper polls finalization for
+no SDK key or session token is sent to storage. The form is sent only to
+Ravensight's own file host (or today's storage host until the switch); any other
+address is refused before anything is sent and the report fails with the usual
+upload failure. Uploads never follow a redirect. The helper polls finalization for
 up to 70 seconds; a timeout is pending, not success. Retry retains the client ID,
 capture time, hash and session. Identity changes or revoked consent stop retries
 instead of creating another paid report. Retry state is memory-only; keep the
