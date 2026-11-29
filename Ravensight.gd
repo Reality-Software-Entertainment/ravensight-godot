@@ -14,7 +14,7 @@
 extends Node
 
 ## The SDK version. Bumped with every tagged release.
-const VERSION := "0.7.2"
+const VERSION := "0.8.0"
 
 ## --- Signals -------------------------------------------------------------
 
@@ -489,6 +489,28 @@ var _scrub_rules: Array = []
 var _jwt_rules: Array = []
 var _email_at: RegEx = null
 
+## Sampled positions for Level heatmaps. The game's switch arrives on the
+## settings and session answers as positionSampling: {intervalSeconds};
+## only POSITION_SAMPLE_SECONDS turn it on, anything else (absent, 0, 1) is
+## off. Nothing is sampled until the game also calls sample_positions().
+const POSITION_SAMPLE_SECONDS: Array[int] = [2, 5, 10, 30, 60]
+## The most position samples one session sends.
+const MAX_POSITION_SAMPLES: int = 3600
+## Seconds between samples from the latest answer, or 0 (off).
+var _position_sample_seconds: int = 0
+var _position_getter: Callable = Callable()
+var _position_getter_set: bool = false
+## _now() at which the next sample is due, or -1.0 while not sampling.
+var _position_next_at: float = -1.0
+## Samples sent in this session, and the session token they count against.
+var _position_count: int = 0
+var _position_count_token: String = ""
+var _position_shape_warned: bool = false
+var _position_freed_warned: bool = false
+## Set while the app is paused or hidden (NOTIFICATION_APPLICATION_PAUSED,
+## sent on mobile backgrounding and when a web page is hidden).
+var _app_paused: bool = false
+
 ## --- Playtest mode ------------------------------------------------------------
 ##
 ## Set from RAVENSIGHT_PLAYTEST_TOKEN and RAVENSIGHT_PLAYTEST_RUN_ID (or the
@@ -601,6 +623,10 @@ func _tick() -> void:
 		_flush_pending()
 	if _quitting and _quit_deadline >= 0.0 and t >= _quit_deadline:
 		_finish_quit()
+	if _position_next_at >= 0.0 and t >= _position_next_at:
+		# One sample per interval: a long frame never sends a burst.
+		_position_next_at = t + float(_position_sample_seconds)
+		_sample_position()
 
 ## Starts tracking once the SDK is ready and active: queues game_started
 ## (once per run) and runs the kill switch check if it has not run.
@@ -638,6 +664,7 @@ func _exit_tree() -> void:
 	_drain_error_logger()
 	_persist_queue()
 	_uninstall_error_logger()
+	stop_sampling_positions()
 
 func _notification(what: int) -> void:
 	match what:
@@ -654,6 +681,7 @@ func _notification(what: int) -> void:
 				# is queued, in case the app is about to be backgrounded.
 				_flush_pending(true)
 		NOTIFICATION_APPLICATION_PAUSED:
+			_app_paused = true
 			if _is_mobile():
 				_on_backgrounded()
 			else:
@@ -661,6 +689,7 @@ func _notification(what: int) -> void:
 					_send_health_once()
 				_flush_pending(true)
 		NOTIFICATION_APPLICATION_RESUMED:
+			_app_paused = false
 			if _is_mobile():
 				_on_foregrounded()
 		NOTIFICATION_APPLICATION_FOCUS_OUT:
@@ -1294,6 +1323,7 @@ func _on_settings_response(code: int, headers: PackedStringArray, body: PackedBy
 			_on_server_tracking_disabled()
 			return
 		_apply_error_capture_settings(parsed, true)
+		_apply_position_sampling(parsed)
 	elif code == 403 and error == "tracking_disabled":
 		_on_server_tracking_disabled()
 		return
@@ -1409,6 +1439,8 @@ func _on_session_response(code: int, headers: PackedStringArray, body: PackedByt
 			session_expires_at = _unix_now() + expires_in
 			_apply_error_capture_settings(parsed, false)
 			_adopt_session_extras(parsed)
+			_count_positions_for(session_token)
+			_apply_position_sampling(parsed)
 			_read_identify_salt(parsed)
 			_backoff_seconds = DEFAULT_RETRY_SECONDS
 			# A success ends any wait an explicit flush cut short.
@@ -1541,6 +1573,117 @@ func track_event_at(event_name: String, position: Vector2, data: Dictionary = {}
 		props.erase("rs_x")
 		props.erase("rs_y")
 	track_event(event_name, props)
+
+## --- Sampled positions for Level heatmaps ---------------------------------------
+
+## Samples where the player is, at the interval the game's settings give
+## (positionSampling.intervalSeconds on the settings and session answers:
+## 2, 5, 10, 30 or 60 seconds; absent or anything else is off, so nothing is
+## sent until the studio turns it on). `getter` takes no arguments and
+## returns {"x": float, "y": float, "level": String} in your game's own
+## world units (or {"position": Vector2, "level": String}), or null when
+## there is nothing to sample (a menu, a cutscene). Each sample is one
+## rs_position event with rs_kind "position", queued by track_event(), so
+## consent, the queue and batching apply. At most MAX_POSITION_SAMPLES a
+## session; none without a key or consent, while tracking is off, or while
+## the app is paused in the background or the web page is hidden. Calling it
+## again replaces the getter. Returns false when `getter` is not a valid
+## Callable.
+func sample_positions(getter: Callable) -> bool:
+	if not getter.is_valid():
+		return false
+	_position_getter = getter
+	_position_getter_set = true
+	_position_next_at = -1.0
+	_sync_position_timer()
+	return true
+
+## Stops sampling positions. Safe to call at any time.
+func stop_sampling_positions() -> void:
+	_position_getter = Callable()
+	_position_getter_set = false
+	_sync_position_timer()
+
+## True while samples are being scheduled: a getter is set, the game's
+## settings give an interval, and tracking is on.
+func is_sampling_positions() -> bool:
+	return _position_next_at >= 0.0
+
+## Seconds between samples from the latest settings or session answer, or 0.
+func get_position_sample_seconds() -> int:
+	return _position_sample_seconds
+
+## Reads positionSampling: {intervalSeconds} from a settings or session
+## answer. Absent, 0, 1 or any other value is off. A changed interval
+## restarts the timer; 0 stops it.
+func _apply_position_sampling(parsed: Variant) -> void:
+	var seconds := 0
+	var value = parsed.get("positionSampling") if parsed is Dictionary else null
+	if value is Dictionary:
+		var n = value.get("intervalSeconds")
+		if (n is int or n is float) and is_finite(float(n)) and float(n) == floorf(float(n)) and POSITION_SAMPLE_SECONDS.has(int(n)):
+			seconds = int(n)
+	if seconds != _position_sample_seconds:
+		_position_sample_seconds = seconds
+		_position_next_at = -1.0
+	_sync_position_timer()
+
+## Starts, restarts or stops the schedule to match the getter, the interval
+## and whether tracking is on.
+func _sync_position_timer() -> void:
+	var want := _position_getter_set and _position_sample_seconds > 0 and _is_ready and _is_active()
+	if not want:
+		_position_next_at = -1.0
+	elif _position_next_at < 0.0:
+		_position_next_at = _now() + float(_position_sample_seconds)
+
+## A new session starts a fresh count of samples. The first session of the
+## launch keeps what was sampled before it opened.
+func _count_positions_for(token: String) -> void:
+	if not _position_count_token.is_empty() and token != _position_count_token:
+		_position_count = 0
+	_position_count_token = token
+
+## One tick: asks the game where the player is and queues one sample.
+## GDScript has no exceptions: a getter whose object was freed is skipped
+## with one warning, and a script error inside the getter is reported by the
+## engine and returns null, which sends nothing.
+func _sample_position() -> bool:
+	if not _position_getter_set or not _is_ready or not _is_active():
+		return false
+	if _app_paused or _backgrounded_at > 0:
+		return false
+	if _position_count >= MAX_POSITION_SAMPLES:
+		return false
+	if not _position_getter.is_valid():
+		if not _position_freed_warned:
+			_position_freed_warned = true
+			push_warning("Ravensight: sample_positions: the getter's object was freed; no sample sent (further misses are not logged)")
+		return false
+	var position = _position_getter.call()
+	if position == null:
+		return false
+	var x = null
+	var y = null
+	var level = null
+	if position is Dictionary:
+		level = position.get("level")
+		var at = position.get("position")
+		if at is Vector2:
+			x = at.x
+			y = at.y
+		else:
+			x = position.get("x")
+			y = position.get("y")
+	var good_level: bool = (level is String or level is StringName) and not str(level).is_empty()
+	if not ((x is float or x is int) and (y is float or y is int) and is_finite(float(x)) and is_finite(float(y)) and good_level):
+		if not _position_shape_warned:
+			_position_shape_warned = true
+			push_warning("Ravensight: sample_positions: the getter must return {\"x\": float, \"y\": float, \"level\": String} with finite numbers and a level name, or null; no sample sent (further bad positions are not logged)")
+		return false
+	track_event("rs_position", {"rs_kind": "position", "rs_x": float(x), "rs_y": float(y), "level": str(level)})
+	_position_count += 1
+	return true
 
 ## Config is public game data, never secrets. Invalid/offline responses keep
 ## the last valid cache for this exact endpoint, key, player and build.
@@ -2503,6 +2646,7 @@ func _update_reason() -> void:
 		_status_reason = reason
 		status_changed.emit(reason)
 	_update_error_capture()
+	_sync_position_timer()
 
 func _is_active() -> bool:
 	return enabled and not _player_opted_out and not _killed and not _playtest_blocked and not _no_key and not _key_refused

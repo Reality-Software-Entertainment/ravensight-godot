@@ -200,6 +200,20 @@ func _run() -> void:
 		"test_campaign_link_from_search_vectors",
 		"test_campaign_link_web_reads_page_once",
 		"test_campaign_link_native_never_reads_page",
+		"test_positions_off_by_default",
+		"test_positions_on_from_session_answer",
+		"test_positions_event_name_and_data",
+		"test_positions_settings_change_restarts_and_zero_stops",
+		"test_positions_bad_intervals_are_off",
+		"test_positions_cap_and_reset_on_new_session",
+		"test_positions_need_consent",
+		"test_positions_need_a_key",
+		"test_positions_stop_while_inactive",
+		"test_positions_stop_while_backgrounded_or_hidden",
+		"test_positions_null_getter_sends_nothing",
+		"test_positions_freed_getter_warns_once",
+		"test_positions_bad_shape_warns_once",
+		"test_positions_stop_and_exit_tree",
 	]
 	# RAVENSIGHT_TEST=name1,name2 runs only those tests.
 	var only := OS.get_environment("RAVENSIGHT_TEST")
@@ -322,7 +336,7 @@ func test_api_base_forms() -> void:
 	eq(fresh.api_url, "https://api.ravensight.io", "default api_url is the bare host")
 	eq(Fake.REQUEST_TIMEOUT_SECONDS, 15.0, "request timeout")
 	eq(fresh.max_queue_size, 500, "default queue cap")
-	eq(Fake.VERSION, "0.7.2", "version constant")
+	eq(Fake.VERSION, "0.8.0", "version constant")
 	var plain: Node = load("res://Ravensight.gd").new()
 	eq(plain.ingest_key, "", "default ingest_key is empty")
 	eq(plain.consent, "opt_out", "default consent")
@@ -1246,7 +1260,7 @@ func test_session_request_carries_sdk() -> void:
 	var sdk := start()
 	sdk.answer(200, {"trackingEnabled": true})
 	var body = JSON.parse_string(sdk.requests[1]["body"])
-	eq(body["sdk"], "godot/0.7.2", "sdk name and version on session create")
+	eq(body["sdk"], "godot/0.8.0", "sdk name and version on session create")
 
 func test_track_purchase_properties() -> void:
 	var sdk := start()
@@ -3621,3 +3635,292 @@ func test_campaign_link_native_never_reads_page() -> void:
 	sdk.answer_all_ok()
 	eq(_session_links(sdk), ["-"], "a native build never reads a page address")
 	eq(sdk.page_search_reads, 0, "and never asks for one")
+
+
+# --- sampled positions ------------------------------------------------------------
+
+## A getter whose object can be freed, for the GDScript stand-in of a throw.
+class Spot extends Object:
+	func where() -> Dictionary:
+		return {"x": 1.0, "y": 2.0, "level": "yard"}
+
+## Started with the settings answer giving `seconds` (or no field when
+## `seconds` is null), a session open and game_started delivered.
+func sampling_session(seconds: Variant, props: Dictionary = {}, session_extra: Dictionary = {}) -> Fake:
+	var sdk := start(props)
+	var settings := {"trackingEnabled": true}
+	if seconds != null:
+		settings["positionSampling"] = {"intervalSeconds": seconds}
+	sdk.answer(200, settings)
+	var session := {"token": "tok_first", "expiresIn": 86400}
+	if seconds != null:
+		session["positionSampling"] = {"intervalSeconds": seconds}
+	session.merge(session_extra, true)
+	sdk.answer(201, session)
+	sdk.answer_all_ok()
+	return sdk
+
+## Position samples queued or sent so far (answers every open request first,
+## so nothing is counted twice).
+func positions(sdk: Fake) -> int:
+	sdk.answer_all_ok()
+	return sent_count(sdk, "rs_position") + queued_names(sdk).count("rs_position")
+
+func _here() -> Variant:
+	return {"x": 3.5, "y": -2.0, "level": "cave_2"}
+
+func test_positions_off_by_default() -> void:
+	var sdk := started_with_session()
+	check(sdk.sample_positions(_here), "the getter is accepted")
+	eq(sdk.get_position_sample_seconds(), 0, "no interval without the answer")
+	check(not sdk.is_sampling_positions(), "not sampling")
+	for i in 30:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "no samples while the game's settings say nothing")
+	eq(Fake.POSITION_SAMPLE_SECONDS, [2, 5, 10, 30, 60], "the allowed intervals")
+	eq(Fake.MAX_POSITION_SAMPLES, 3600, "the per session cap")
+
+func test_positions_on_from_session_answer() -> void:
+	# The settings answer says nothing; the session answer turns it on.
+	var sdk := start()
+	sdk.answer(200, {"trackingEnabled": true})
+	sdk.answer(201, {"token": "t1", "expiresIn": 86400, "positionSampling": {"intervalSeconds": 5}})
+	sdk.answer_all_ok()
+	eq(sdk.get_position_sample_seconds(), 5, "interval read from the session answer")
+	sdk.sample_positions(_here)
+	check(sdk.is_sampling_positions(), "sampling")
+	sdk.advance(4.0)
+	eq(positions(sdk), 0, "nothing before the first interval")
+	sdk.advance(1.0)
+	eq(positions(sdk), 1, "one sample at 5 seconds")
+	sdk.advance(5.0)
+	sdk.advance(5.0)
+	eq(positions(sdk), 3, "one per interval")
+	sdk.advance(60.0)
+	eq(positions(sdk), 4, "a long frame sends one sample, never a burst")
+
+func test_positions_event_name_and_data() -> void:
+	var sdk := sampling_session(2, {"flush_interval": 100000.0})
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	eq(last_name(sdk), "rs_position", "event name")
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 3.5, "rs_y": -2.0, "level": "cave_2"}, "event data exactly")
+	sdk.sample_positions(func(): return {"position": Vector2(7, 8), "level": &"yard"})
+	sdk.advance(2.0)
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 7.0, "rs_y": 8.0, "level": "yard"}, "a Vector2 position and a StringName level")
+	eq(typeof(last_data(sdk)["rs_x"]), TYPE_FLOAT, "rs_x is a float")
+	sdk.sample_positions(func(): return {"x": 4, "y": 0, "level": "pit"})
+	sdk.advance(2.0)
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 4.0, "rs_y": 0.0, "level": "pit"}, "whole numbers are sent as floats")
+	sdk.flush()
+	var sent: Dictionary = {}
+	for r in sdk.requests:
+		if r["path"] == "/track/batch":
+			for e in sdk.events_in(r):
+				if e["event"] == "rs_position":
+					sent = e["data"]
+	eq(sent.get("rs_kind"), "position", "rs_kind on the wire")
+	eq(float(sent.get("rs_x")), 4.0, "rs_x on the wire")
+	check(sent.has("rs_event_id"), "an event id like every other event")
+
+func test_positions_settings_change_restarts_and_zero_stops() -> void:
+	var sdk := sampling_session(10)
+	sdk.sample_positions(_here)
+	sdk.advance(8.0)
+	# A later settings answer (a re-check) changes the interval: the timer restarts.
+	sdk._on_settings_response(200, PackedStringArray(), JSON.stringify({"trackingEnabled": true, "positionSampling": {"intervalSeconds": 5}}).to_utf8_buffer())
+	eq(sdk.get_position_sample_seconds(), 5, "new interval")
+	sdk.advance(4.0)
+	eq(positions(sdk), 0, "restarted: the old 10 second tick does not fire at 10")
+	sdk.advance(1.0)
+	eq(positions(sdk), 1, "first sample 5 seconds after the change")
+	# The same interval again keeps the schedule.
+	sdk.advance(3.0)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 5}})
+	sdk.advance(2.0)
+	eq(positions(sdk), 2, "an unchanged interval does not restart")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 0}})
+	check(not sdk.is_sampling_positions(), "0 stops")
+	for i in 10:
+		sdk.advance(5.0)
+	eq(positions(sdk), 2, "nothing after 0")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	sdk.advance(2.0)
+	eq(positions(sdk), 3, "on again without calling sample_positions again")
+	sdk._apply_position_sampling({})
+	check(not sdk.is_sampling_positions(), "an answer without the field is off")
+
+func test_positions_bad_intervals_are_off() -> void:
+	var sdk := started_with_session()
+	sdk.sample_positions(_here)
+	for bad in [1, 0, 3, 5.5, -5, 120, "5", null, true]:
+		sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": bad}})
+		eq(sdk.get_position_sample_seconds(), 0, "interval %s is off" % str(bad))
+	sdk._apply_position_sampling({"positionSampling": 5})
+	eq(sdk.get_position_sample_seconds(), 0, "a bare number is off")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 30.0}})
+	eq(sdk.get_position_sample_seconds(), 30, "a whole number parsed as a float is on")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 1}})
+	for i in 10:
+		sdk.advance(1.0)
+	eq(positions(sdk), 0, "1 second is off: no samples")
+
+func test_positions_cap_and_reset_on_new_session() -> void:
+	var sdk := sampling_session(2, {"mobile": true})
+	sdk.sample_positions(_here)
+	for i in Fake.MAX_POSITION_SAMPLES + 20:
+		sdk.advance(2.0)
+		if i % 50 == 0:
+			sdk.answer_all_ok()
+	eq(positions(sdk), Fake.MAX_POSITION_SAMPLES, "at most 3,600 samples in one session")
+	# A new session opens (back from the background past the timeout).
+	sdk.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	sdk.fake_unix += 1800
+	sdk.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	sdk.answer(202, {})
+	eq(sdk.unanswered()[0]["path"], "/session", "a new session opens")
+	sdk.answer(201, {"token": "tok_second", "expiresIn": 86400, "positionSampling": {"intervalSeconds": 2}})
+	var before := positions(sdk)
+	sdk.advance(2.0)
+	sdk.advance(2.0)
+	eq(positions(sdk) - before, 2, "the count starts over in the new session")
+	# A session answer without the field turns sampling off.
+	sdk._drop_session()
+	sdk.flush()
+	eq(sdk.unanswered()[0]["path"], "/session", "a third session opens")
+	sdk.answer(201, {"token": "tok_third", "expiresIn": 86400})
+	check(not sdk.is_sampling_positions(), "a session answer without positionSampling is off")
+
+func test_positions_need_consent() -> void:
+	var sdk := start({"consent": "opt_in"})
+	sdk.sample_positions(_here)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	check(not sdk.is_sampling_positions(), "not sampling before the yes")
+	for i in 10:
+		sdk.advance(2.0)
+	eq(sdk.pending_events.size(), 0, "nothing queued without consent")
+	eq(sdk.requests.size(), 0, "nothing sent without consent")
+	# Opting out stops a running sampler.
+	var on := sampling_session(2)
+	on.sample_positions(_here)
+	on.advance(2.0)
+	eq(positions(on), 1, "sampling before the opt-out")
+	on.set_tracking_enabled(false)
+	check(not on.is_sampling_positions(), "the opt-out stops sampling")
+	for i in 5:
+		on.advance(2.0)
+	eq(on.pending_events.size(), 0, "nothing after the opt-out")
+
+func test_positions_need_a_key() -> void:
+	var sdk := start({"ingest_key": "", "optional": true})
+	sdk.sample_positions(_here)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	for i in 10:
+		sdk.advance(2.0)
+	check(not sdk.is_sampling_positions(), "never sampling without a key")
+	eq(sdk.pending_events.size(), 0, "nothing queued")
+	eq(sdk.requests.size(), 0, "nothing sent")
+
+func test_positions_stop_while_inactive() -> void:
+	var sdk := sampling_session(2)
+	sdk.sample_positions(_here)
+	sdk.set_enabled(false)
+	check(not sdk.is_sampling_positions(), "set_enabled(false) stops sampling")
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "nothing while disabled")
+	sdk.set_enabled(true)
+	sdk.answer_all_ok()
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "back on with the game")
+	sdk._on_server_tracking_disabled()
+	check(not sdk.is_sampling_positions(), "the kill switch stops sampling")
+
+func test_positions_stop_while_backgrounded_or_hidden() -> void:
+	var phone := sampling_session(2, {"mobile": true})
+	phone.sample_positions(_here)
+	phone.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	for i in 5:
+		phone.advance(2.0)
+	eq(positions(phone), 0, "nothing while in the background")
+	phone.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	phone.advance(2.0)
+	eq(positions(phone), 1, "sampling again once back")
+	var page := sampling_session(2, {"web": true})
+	page.sample_positions(_here)
+	page.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	for i in 5:
+		page.advance(2.0)
+	eq(positions(page), 0, "nothing while the page is hidden")
+	page.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	page.advance(2.0)
+	eq(positions(page), 1, "sampling again when shown")
+	var desk := sampling_session(2)
+	desk.sample_positions(_here)
+	desk.notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+	desk.advance(2.0)
+	eq(positions(desk), 1, "focus loss on desktop is not a pause")
+
+func test_positions_null_getter_sends_nothing() -> void:
+	var sdk := sampling_session(2)
+	check(not sdk.sample_positions(Callable()), "an empty Callable is refused")
+	check(not sdk.is_sampling_positions(), "and nothing starts")
+	sdk.sample_positions(func(): return null)
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "a null position sends nothing")
+	check(not sdk._position_shape_warned, "null is not a bad shape")
+
+func test_positions_freed_getter_warns_once() -> void:
+	# GDScript has no exceptions: a getter whose object is gone is the stand-in.
+	var sdk := sampling_session(2)
+	var spot := Spot.new()
+	check(sdk.sample_positions(Callable(spot, "where")), "accepted while valid")
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "sampled while the object lives")
+	spot.free()
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 1, "nothing once the object is freed")
+	check(sdk._position_freed_warned, "warned once")
+	check(sdk.is_sampling_positions(), "the game keeps running and the timer stays")
+
+func test_positions_bad_shape_warns_once() -> void:
+	var sdk := sampling_session(2)
+	var bad: Array = [
+		Vector2(1, 2),
+		"cave",
+		{"x": 1.0, "y": 2.0},
+		{"x": 1.0, "y": 2.0, "level": ""},
+		{"x": 1.0, "y": 2.0, "level": 7},
+		{"x": NAN, "y": 2.0, "level": "a"},
+		{"x": 1.0, "y": INF, "level": "a"},
+		{"x": "1", "y": 2.0, "level": "a"},
+		{"position": Vector2(NAN, 0), "level": "a"},
+	]
+	for value in bad:
+		var v = value
+		sdk.sample_positions(func(): return v)
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "no sample for any bad shape")
+	check(sdk._position_shape_warned, "warned")
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "a good position afterwards is sent")
+
+func test_positions_stop_and_exit_tree() -> void:
+	var sdk := sampling_session(2)
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	sdk.stop_sampling_positions()
+	check(not sdk.is_sampling_positions(), "stopped")
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 1, "nothing after stop")
+	sdk.sample_positions(_here)
+	check(sdk.is_sampling_positions(), "started again")
+	root.remove_child(sdk)
+	check(not sdk.is_sampling_positions(), "leaving the tree stops sampling")
+	sdk.advance(2.0)
+	eq(queued_names(sdk).count("rs_position"), 0, "nothing after leaving the tree")
+	sdk.free()

@@ -76,6 +76,8 @@ It is safe to call from any autoload, even before Ravensight's own
 | --- | --- |
 | `track_event(name, data = {})` | Queue an event. |
 | `track_event_at(name, position, data = {})` | Queue an event with a `Vector2` position for Level heatmaps. See Positions for Level heatmaps. |
+| `sample_positions(getter)` | Sample where the player is, once per interval, when the game's settings turn it on. Returns `false` for an invalid `Callable`. See Sampled positions. |
+| `stop_sampling_positions()` | Stop sampling positions. |
 | `flush()` | Send what is queued now instead of waiting for the timer. Cuts a backoff wait short; a server's Retry-After wait still holds. |
 | `quit(exit_code = 0)` | Send `game_exited` and the queue, then quit. Call it from your own Quit button instead of `get_tree().quit()`. |
 | `submit_feedback(message, category = "", rating = 0)` | Send player feedback. `category` is optional and one of `FEEDBACK_CATEGORIES`: `bug`, `suggestion`, `complaint`, `praise`, `playtest`, `other`. `rating` is 0 to leave it out, or a whole number from 1 to 5. Needs an open session. |
@@ -313,7 +315,7 @@ key and none of these options.
 | 0.6.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `track_event_at()` sends positions as `rs_x` and `rs_y` for Level heatmaps. |
 | 0.7.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `identify()` and `reset_identity()`. Needs the API's identify support (`POST /identify` and `identify.salt` on the session answer); an API without it gets no identify request. Campaign links: `campaignLink` on the session, which an API without campaign links ignores. |
 | 0.7.1 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 7: long secrets with no digit, and slashed secrets shaped like paths, become `[token]`. |
-| 0.7.2 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 8: a URL joined to the word before it loses its query and password, IPv4-mapped IPv6 becomes one `[ip]`, and every scrub rule runs in linear time. |
+| 0.8.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `sample_positions()` for Level heatmaps (needs an API that answers `positionSampling`; an API without it never turns sampling on). Scrub contract 8: a URL joined to the word before it loses its query and password, IPv4-mapped IPv6 becomes one `[ip]`, and every scrub rule runs in linear time. Screenshot uploads only go to Ravensight's own file host. |
 
 ## Levels and deaths
 
@@ -352,6 +354,39 @@ sent. `rs_x` and `rs_y` win over the same keys in `data`, and your dictionary
 is not changed. If a component is `NAN` or `INF`, the event is still sent,
 without `rs_x` and `rs_y`. Level heatmaps read `rs_x` and `rs_y` first, then
 plain `x` and `y`, so events you already send with `x` and `y` keep working.
+
+## Sampled positions
+
+`sample_positions(getter)` shows where players spend their time on a Level
+heatmap. Give it a `Callable` that returns where the player is, in your
+game's own world units, with the level name, or `null` when there is nothing
+to sample (a menu, a cutscene):
+
+```gdscript
+func _ready() -> void:
+	Ravensight.sample_positions(func():
+		if not is_instance_valid(player):
+			return null
+		return {"position": player.global_position, "level": current_level})
+```
+
+`{"x": float, "y": float, "level": String}` works too. It is off by default:
+the studio turns it on in the game's settings and picks how often, every 2,
+5, 10, 30 or 60 seconds. Until then the SDK never calls your getter. Each
+sample is one `rs_position` event with `rs_kind` `position`, `rs_x`, `rs_y`
+and `level`, sent like any other event, so it is one event on the event
+meter: at every 5 seconds, an hour of play is 720 events. Turning it off in
+the settings stops the samples, also for builds already shipped.
+
+- At most 3,600 samples a session; the count starts over with a new session.
+- Nothing without a key or the player's consent, while tracking is off, while
+  the app is in the background or the web page is hidden.
+- A getter that returns something else (no level, a `NAN`) sends nothing and
+  logs one warning. A getter whose object was freed is skipped the same way.
+  An error inside your getter is reported by the engine and sends nothing;
+  the game keeps running.
+- Calling it again replaces the getter. `stop_sampling_positions()` stops it,
+  and so does the SDK leaving the tree.
 
 ## Typed events
 
