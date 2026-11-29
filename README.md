@@ -741,7 +741,24 @@ server also validates and sanitizes images. Uploads use a presigned HTTPS form;
 no SDK key or session token is sent to storage. The form is sent only to
 Ravensight's own file host (or today's storage host until the switch); any other
 address is refused before anything is sent and the report fails with the usual
-upload failure. Uploads never follow a redirect. The helper polls finalization for
+upload failure. Uploads never follow a redirect.
+
+`report_failed` still carries only a message. To tell failures apart, read
+`last_failure_code` on the reports node when the signal arrives. It is set
+before every `report_failed` and cleared when an attempt starts or succeeds:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_upload` | The upload address was refused; nothing was sent. |
+| `upload_failed` | The upload was answered with anything but a 2xx, a redirect included. |
+| `report_session_changed` | The session, device or endpoint changed, or tracking was turned off. |
+| `no_session` | No session could be opened. |
+| `report_failed` | The report server refused the request or could not be reached. |
+| `invalid_response` | The report server's answer could not be read. |
+| `report_canceled` | The screenshot could not be saved. |
+
+It is empty for a refused screenshot (empty or too large), a report that is
+still processing, and a text-only send that may already be saved. The helper polls finalization for
 up to 70 seconds; a timeout is pending, not success. Retry retains the client ID,
 capture time, hash and session. Identity changes or revoked consent stop retries
 instead of creating another paid report. Retry state is memory-only; keep the

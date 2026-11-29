@@ -6,6 +6,10 @@
 
 - Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with the usual upload failure. Uploads never follow a redirect.
 
+### Added
+
+- `last_failure_code` on `RavensightReports`, set before every `report_failed` signal (which still carries only a message) and cleared when an attempt starts or succeeds. A refused upload address is `invalid_upload`; any answer to the upload other than a 2xx, a redirect included, is `upload_failed`. The other codes are listed in the README.
+
 ## [0.7.1] - 2026-11-28
 
 ### Fixed

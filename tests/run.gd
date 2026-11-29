@@ -1587,6 +1587,7 @@ func test_report_screenshot_retry() -> void:
 	eq(upload.headers.size(), 1, "storage only has multipart content type")
 	check(upload.body is PackedByteArray, "storage uses binary multipart")
 	sdk.answer(503, {})
+	eq(reports.last_failure_code, "upload_failed", "a failed upload answer is upload_failed")
 	reports.retry_report()
 	eq(sdk.unanswered()[0].body, original, "retry preserves client ID timestamp hash and body")
 	sdk.answer(201, {"id": "submission", "status": "pending"})
@@ -1595,6 +1596,7 @@ func test_report_screenshot_retry() -> void:
 	eq(sdk.unanswered()[0].path, "/reports/submission/finalize", "successful upload is finalized")
 	sdk.answer(200, {"status": "complete", "reportId": "report"})
 	eq(submitted, ["report"], "deduplicated complete receipt emitted")
+	eq(reports.last_failure_code, "", "no failure code after success")
 
 func test_report_rejects_unsafe_storage() -> void:
 	var sdk := started_with_session()
@@ -1607,10 +1609,12 @@ func test_report_rejects_unsafe_storage() -> void:
 	sdk.answer(200, {"url": "http://storage.example/upload", "fields": {"key": "image"}})
 	eq(sdk.unanswered().size(), 0, "insecure storage rejected without text fallback")
 	eq(failures.size(), 1, "upload failure surfaced")
+	eq(reports.last_failure_code, "invalid_upload", "plain http is a refused address")
 	sdk.session_token = "changed"
 	reports.retry_report()
 	eq(sdk.unanswered().size(), 0, "retry cannot rebind to another session")
 	eq(failures.size(), 2, "scope change surfaced")
+	eq(reports.last_failure_code, "report_session_changed", "scope change has its code")
 
 ## tests/upload-host-vectors.json is copied unchanged from the platform repo's
 ## docs/files-domain/upload-host-vectors.json (upload host check, version 1).
@@ -1666,6 +1670,7 @@ func test_report_refused_upload_host_sends_nothing() -> void:
 		eq(sdk.requests.size(), before, "no storage request for %s" % url)
 		eq(sdk.unanswered().size(), 0, "nothing waiting for %s" % url)
 		eq(failures, ["Screenshot upload failed. Retry or send text only."], "the upload failure is surfaced for %s" % url)
+		eq(reports.last_failure_code, "invalid_upload", "a refused address is invalid_upload for %s" % url)
 		root.remove_child(sdk)
 		sdk.free()
 
@@ -1683,6 +1688,7 @@ func test_report_upload_redirect_is_a_failure() -> void:
 	sdk.answer(302, "", ["Location: https://example.com/elsewhere"])
 	eq(sdk.requests.size(), before, "the redirect is not followed and nothing is finalized")
 	eq(failures, ["Screenshot upload failed. Retry or send text only."], "a redirect is a failed upload")
+	eq(reports.last_failure_code, "upload_failed", "a redirect answer is upload_failed")
 
 ## Every request, the storage upload included, is made by an HTTPRequest that
 ## follows no redirect.
