@@ -313,7 +313,7 @@ key and none of these options.
 | 0.6.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `track_event_at()` sends positions as `rs_x` and `rs_y` for Level heatmaps. |
 | 0.7.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `identify()` and `reset_identity()`. Needs the API's identify support (`POST /identify` and `identify.salt` on the session answer); an API without it gets no identify request. Campaign links: `campaignLink` on the session, which an API without campaign links ignores. |
 | 0.7.1 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 7: long secrets with no digit, and slashed secrets shaped like paths, become `[token]`. |
-| 0.7.2 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 8: a URL joined to the word before it loses its query, short IPv6 forms become `[ip]`, and every scrub rule runs in linear time. |
+| 0.7.2 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 8: a URL joined to the word before it loses its query and password, IPv4-mapped IPv6 becomes one `[ip]`, and every scrub rule runs in linear time. |
 
 ## Levels and deaths
 

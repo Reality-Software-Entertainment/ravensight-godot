@@ -2156,38 +2156,46 @@ func _first_captured_error_index() -> int:
 ## The contract's scrub, applied on the device before anything is queued.
 ## The input is cut to 4 times `limit` first (a huge log line never costs
 ## more than a bounded scrub) and the result to `limit`. Contract version 8:
-## every rule is linear in its input.
+## every rule is linear in its input. Patterns spell out both cases instead
+## of (?i): Godot's RegEx is in UTF mode, where a caseless "s" or "k" also
+## matches non-ASCII letters the server's patterns never match.
 func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 	if _scrub_rules.is_empty():
-		# The server's \s (JavaScript's white space), so a URL ends where the
-		# server's does. Godot's RegEx \b and \d are ASCII, like the server's.
+		# The server's \s (JavaScript's white space), so every rule stops where
+		# the server's does. Godot's RegEx \b and \d are ASCII, like the server's.
 		var ws := "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
-		# The URL scheme is the whole word before "://", from a word boundary
-		# where every character outside ASCII is a word character (contract
-		# version 8), so 1.https://, x_https:// and éhttps:// are URLs too.
-		var scheme := "A-Za-z0-9_+.\\-\\x{80}-\\x{10FFFF}"
+		# The last two passes find "://" after a word that starts at a word
+		# boundary: ASCII letters, digits, "_", "+", ".", "-" and every
+		# character outside ASCII are word characters; the word may be empty.
+		var word := "A-Za-z0-9_+.\\-\\x{80}-\\x{10FFFF}"
+		var hex := "[0-9A-Fa-f]"
 		var rules := [
-			# In the server's order. A URL loses any user:password@ (up to the
-			# last "@" before the path), its query and its fragment; a "(" does
-			# not end the query.
-			["(?<![" + scheme + "])([" + scheme + "]+://)(?:[^" + ws + "/?#'\"<>]*@)?([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
-			["(?i)\\bBearer[" + ws + "]+[A-Za-z0-9\\-._~+/]+=*", "[token]", 0],
+			# In the server's order. 1: version 7's URL rule. A URL loses any
+			# user:password@ (up to the last "@" before the path), its query
+			# and its fragment; a "(" does not end the query.
+			["(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)(?:[^" + ws + "/?#'\"<>]*@)?([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
+			["\\b[Bb][Ee][Aa][Rr][Ee][Rr][" + ws + "]+[A-Za-z0-9\\-._~+/]+=*", "[token]", 0],
 			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]", 0],
 			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
 			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
 			# A home folder is the whole segment up to the next slash, quote,
 			# <, >, ':' or end of line, spaces included, possibly empty.
-			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
+			["[A-Za-z]:[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
 			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~", 0],
-			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]", 0],
-			["(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b", "[ip]", 0],
+			["\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b", "[ip]", 0],
+			["\\b(?:" + hex + "{1,4}:){7}" + hex + "{1,4}\\b", "[ip]", 0],
 			# A compressed IPv6 address needs a digit, so a C++ scope such as
-			# Face::Add stays; one that ends in an IPv4 address (already [ip]
-			# here, as in ::ffff:1.2.3.4) is one address.
-			["(?i)(?:\\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\\b)?(?::?\\[ip\\])?", "[ip]", 1],
-			# Long base64 or hex runs last, in the server's order: see
-			# _scrub_long_runs().
+			# Face::Add stays.
+			["(?:\\b" + hex + "{1,4}(?::" + hex + "{1,4}){0,6})?::(?:" + hex + "{1,4}(?::" + hex + "{1,4}){0,6}\\b)?", "[ip]", 1],
+			# An IPv4-mapped address (::ffff:1.2.3.4, already ::ffff:[ip]
+			# here) is one [ip] when it has "::".
+			["(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\\[ip\\]", "[ip]", 3],
+			# Long base64 or hex runs: see _scrub_long_runs().
 			["", "", 2],
+			# Last, after every "://": its user:password@, then its query and
+			# fragment, so contract version 8 only ever removes more than 7.
+			["(?<![" + word + "])([" + word + "]*://)[^" + ws + "/?#'\"<>]*@", "$1", 0],
+			["(?<![" + word + "])([" + word + "]*://)([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
 		]
 		for r in rules:
 			var re := RegEx.new()
@@ -2199,27 +2207,29 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 		match rule[2]:
 			2:
 				out = _scrub_long_runs(out)
-			1:
-				out = _replace_ipv6(out, rule[0])
+			1, 3:
+				out = _replace_matches(out, rule[0], rule[2])
 			_:
 				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
 
-## Replaces each compressed IPv6 match that contains a digit or ends in
-## [ip] (an IPv4 address already scrubbed) with [ip].
-func _replace_ipv6(text: String, re: RegEx) -> String:
+## Replaces a match with [ip] when it qualifies: kind 1 (compressed IPv6)
+## when it has a digit, kind 3 (IPv4-mapped) when it has "::".
+func _replace_matches(text: String, re: RegEx, kind: int) -> String:
 	var parts := PackedStringArray()
 	var at := 0
 	for m in re.search_all(text):
 		var hit := m.get_string()
 		parts.append(text.substr(at, m.get_start() - at))
-		var keep := not hit.ends_with("[ip]")
-		if keep:
+		var replace := false
+		if kind == 3:
+			replace = hit.contains("::")
+		else:
 			for ch in hit:
 				if ch >= "0" and ch <= "9":
-					keep = false
+					replace = true
 					break
-		parts.append(hit if keep else "[ip]")
+		parts.append("[ip]" if replace else hit)
 		at = m.get_end()
 	parts.append(text.substr(at))
 	return "".join(parts)
