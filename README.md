@@ -312,6 +312,7 @@ key and none of these options.
 | 0.5.0 | 4.x (CI on 4.5-stable) | `/api/v1` | Saved queue, origin, gzip and signing, ads and attribution, exposure tagging, device fields. Needs a Ravensight server that keeps millisecond timestamps, accepts `origin`, gzip and signatures, and knows the `rs_ad_*` and `rs_attr_*` keys. |
 | 0.6.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `track_event_at()` sends positions as `rs_x` and `rs_y` for Level heatmaps. |
 | 0.7.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `identify()` and `reset_identity()`. Needs the API's identify support (`POST /identify` and `identify.salt` on the session answer); an API without it gets no identify request. Campaign links: `campaignLink` on the session, which an API without campaign links ignores. |
+| 0.7.1 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 7: long secrets with no digit, and slashed secrets shaped like paths, become `[token]`. |
 
 ## Levels and deaths
 
@@ -429,8 +430,11 @@ hook and drops anything held at once.
 **What is never sent.** The SDK's own requests and log lines are never
 captured. Messages, stacks and the trail are scrubbed on the device before
 they are queued: email addresses become `[email]`, tokens, `gt_` keys and
-long base64 or hex runs with a digit become `[token]` (a file path such as
-`res://addons/inventory2/slot.gd` is kept), IP addresses become `[ip]`, home
+long random strings become `[token]` with or without a digit. A file path
+such as `res://addons/inventory2/slot.gd` or `Assets/Slot.cs` is kept unless
+one of its folders looks like a random id; a long function name made of
+words such as `_on_inventory_slot_pressed` is kept in a stack frame or a
+call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, home
 folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment.
 
 **Bounded spend.** One captured error is one event on your usage meter.

@@ -14,7 +14,7 @@
 extends Node
 
 ## The SDK version. Bumped with every tagged release.
-const VERSION := "0.7.0"
+const VERSION := "0.7.1"
 
 ## --- Signals -------------------------------------------------------------
 
@@ -2159,23 +2159,25 @@ func _first_captured_error_index() -> int:
 func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 	if _scrub_rules.is_empty():
 		var rules := [
-			# A URL loses any user:password@, then its query and fragment.
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#@]*@", "$1"],
+			# In the server's order. A URL loses any user:password@ (up to the
+			# last "@" before the path), then its query and fragment.
+			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#]*@", "$1"],
 			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s?#]*)[?#][^\\s]*", "$1"],
-			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
 			["(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]+", "[token]"],
 			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]"],
 			["\\bgt_[A-Za-z0-9_]+", "[token]"],
-			# Long base64 or hex runs: see _scrub_long_runs(), between these.
-			["", ""],
+			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
+			# A home folder is the whole segment up to the next slash, quote,
+			# <, >, ':' or end of line, spaces included, possibly empty.
+			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~"],
+			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~"],
 			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]"],
 			# IPv6: the full eight groups, or a compressed form with "::". A
 			# match needs a digit, so a C++ scope such as Face::Add stays.
 			["ipv6:(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}\\b|(?<![\\w:])::1\\b", "[ip]"],
-			# A home folder is the whole segment up to the next slash, quote,
-			# <, >, ':' or end of line, spaces included (contract 5).
-			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]+", "~"],
-			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]+", "~"],
+			# Long base64 or hex runs last, in the server's order: see
+			# _scrub_long_runs().
+			["", ""],
 		]
 		for r in rules:
 			var re := RegEx.new()
@@ -2212,15 +2214,23 @@ func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String
 		at = m.get_end()
 	return out + text.substr(at)
 
-## A run of 32 or more base64 characters with a digit becomes [token],
-## unless it is a path: it has a "/" and every piece between slashes is
-## empty or a path word under 32 characters: one or more parts joined by
-## "_" or "-", each part lowercase, CamelCase, or an acronym of 1 to 6
-## capitals or digits. A secret with slashes is still a
-## token; a res:// path with a digit in it is not.
+## A run of 32 or more base64 characters becomes [token] unless it is a
+## name or a path (contract version 7, ported from the server's
+## errorScrub.js). Scrubbing wins on doubt. A word part is lowercase,
+## CamelCase or an acronym of 1 to 6 capitals or digits, always under 32
+## characters; its digits are one run of at most 4 at its end, and an
+## all-caps part with a letter and a digit is at most 3 characters (slot2,
+## Level2, 2026, UE5; not abc123def456 or AB12). Text is made of words when
+## every part between "_" or "-" is empty or a word part. A name has no
+## digit and no "/", is made of words, and reads as code: followed by "("
+## or " (", or right after "." or "::". A path has a "/", every piece
+## between slashes is empty or under 32 characters and made of words, and
+## it starts with "/" (res://, user://, /Game/) or is followed by a real
+## extension: "." and 1 to 6 letters or digits, then the end or a character
+## outside the run alphabet.
 func _scrub_long_runs(text: String) -> String:
 	if _long_run_rules.is_empty():
-		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$"]:
+		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
 			var re := RegEx.new()
 			re.compile(pattern)
 			_long_run_rules.append(re)
@@ -2228,29 +2238,57 @@ func _scrub_long_runs(text: String) -> String:
 	var at := 0
 	for m in (_long_run_rules[0] as RegEx).search_all(text):
 		var run := m.get_string()
-		out += text.substr(at, m.get_start() - at)
-		out += "[token]" if (_long_run_rules[1] as RegEx).search(run) != null and not _is_path_run(run) else run
+		var start := m.get_start()
+		out += text.substr(at, start - at)
+		var before := text.substr(maxi(0, start - 2), mini(2, start))
+		out += run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]"
 		at = m.get_end()
 	return out + text.substr(at)
 
-func _is_path_run(run: String) -> bool:
+## True for a name or a path; `before` is the two characters before the run,
+## `after` the eight after it.
+func _keep_long_run(run: String, before: String, after: String) -> bool:
+	if (_long_run_rules[1] as RegEx).search(run) == null:
+		var code := _call_after(after, 0) or (after.begins_with(" ") and _call_after(after, 1)) or before.ends_with(".") or before == "::"
+		return code and _is_words(run)
+	return _is_path_run(run, after)
+
+## A "(" at `at` that no combining mark follows (a mark fails closed).
+func _call_after(after: String, at: int) -> bool:
+	if after.length() <= at or after[at] != "(":
+		return false
+	if after.length() <= at + 1:
+		return true
+	var c := after.unicode_at(at + 1)
+	return not ((c >= 0x0300 and c <= 0x036F) or (c >= 0x1AB0 and c <= 0x1AFF) or (c >= 0x1DC0 and c <= 0x1DFF) or (c >= 0x20D0 and c <= 0x20FF) or (c >= 0xFE20 and c <= 0xFE2F))
+
+func _is_path_run(run: String, after: String) -> bool:
 	if not run.contains("/"):
+		return false
+	if not run.begins_with("/") and (_long_run_rules[6] as RegEx).search(after) == null:
 		return false
 	for piece in run.split("/"):
 		if piece.is_empty():
 			continue
-		if piece.length() >= 32:
+		if piece.length() >= 32 or not _is_words(piece, false):
 			return false
-		for part in piece.replace("-", "_").split("_"):
-			if part.is_empty():
-				return false
-			var word := false
-			for i in range(2, 5):
-				if (_long_run_rules[i] as RegEx).search(part) != null:
-					word = true
-					break
-			if not word:
-				return false
+	return true
+
+## Every part between "_" or "-" is a word part; an empty part is allowed
+## only in a name (`allow_empty`), never in a path piece.
+func _is_words(text: String, allow_empty: bool = true) -> bool:
+	for part in text.replace("-", "_").split("_"):
+		if part.is_empty():
+			if allow_empty:
+				continue
+			return false
+		if part.length() >= 32 or (_long_run_rules[5] as RegEx).search(part) == null:
+			return false
+		var acronym := (_long_run_rules[4] as RegEx).search(part) != null
+		if acronym and part.length() > 3 and (_long_run_rules[7] as RegEx).search(part) != null and (_long_run_rules[8] as RegEx).search(part) != null:
+			return false
+		if not (acronym or (_long_run_rules[2] as RegEx).search(part) != null or (_long_run_rules[3] as RegEx).search(part) != null):
+			return false
 	return true
 
 ## The message with its variable parts replaced, for the local dedupe key.

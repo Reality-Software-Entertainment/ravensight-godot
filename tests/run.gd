@@ -315,7 +315,7 @@ func test_api_base_forms() -> void:
 	eq(fresh.api_url, "https://api.ravensight.io", "default api_url is the bare host")
 	eq(Fake.REQUEST_TIMEOUT_SECONDS, 15.0, "request timeout")
 	eq(fresh.max_queue_size, 500, "default queue cap")
-	eq(Fake.VERSION, "0.7.0", "version constant")
+	eq(Fake.VERSION, "0.7.1", "version constant")
 	var plain: Node = load("res://Ravensight.gd").new()
 	eq(plain.ingest_key, "", "default ingest_key is empty")
 	eq(plain.consent, "opt_out", "default consent")
@@ -1239,7 +1239,7 @@ func test_session_request_carries_sdk() -> void:
 	var sdk := start()
 	sdk.answer(200, {"trackingEnabled": true})
 	var body = JSON.parse_string(sdk.requests[1]["body"])
-	eq(body["sdk"], "godot/0.7.0", "sdk name and version on session create")
+	eq(body["sdk"], "godot/0.7.1", "sdk name and version on session create")
 
 func test_track_purchase_properties() -> void:
 	var sdk := start()
@@ -2043,25 +2043,27 @@ func test_printed_lines_never_evict_errors() -> void:
 ## docs/errors/scrub-vectors.json: the server and every SDK must agree.
 func test_shared_scrub_vectors() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
-	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() > 0, "the fixture loads")
+	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() >= 70, "the fixture loads with at least 70 cases")
+	check(doc is Dictionary and int(doc.get("version", 0)) == 7, "the fixture is contract version 7")
 	if not doc is Dictionary:
 		return
 	var sdk := make()
 	for c in doc["cases"]:
 		eq(sdk._scrub(str(c["in"])), str(c["out"]), "vector '%s'" % c["name"])
+		eq(sdk._scrub(sdk._scrub(str(c["in"]))), sdk._scrub(str(c["in"])), "vector '%s' is idempotent" % c["name"])
 	sdk.free()
 
 func test_scrub_cuts_long_input_fast() -> void:
 	var sdk := make()
-	for blob in ["a1/".repeat(66667), "1:".repeat(100000), "x@".repeat(100000), "https://u:p@".repeat(20000)]:
+	for blob in ["a1/".repeat(66667), "a".repeat(200000), "/ab1".repeat(50000), "a/b.c".repeat(40000), "1:".repeat(100000), "x@".repeat(100000), "https://u:p@".repeat(20000)]:
 		var started := Time.get_ticks_msec()
 		var out := sdk._scrub(blob, MAX_STACK)
 		var took := Time.get_ticks_msec() - started
 		check(took < 1000, "200,000 characters scrub fast (%d ms)" % took)
 		check(out.length() <= MAX_STACK, "the result is cut to the limit")
-	eq(sdk._scrub("m".repeat(500), 200).length(), 200, "cut to the field limit after scrubbing")
+	eq(sdk._scrub("m ".repeat(250), 200).length(), 200, "cut to the field limit after scrubbing")
 	# Cut to 4 times the limit before scrubbing: a token past it is never read.
-	eq(sdk._scrub("ok " + "x".repeat(900) + " gt_live_abc", 200), "ok " + "x".repeat(197), "input past 4 times the limit is dropped first")
+	eq(sdk._scrub("ok " + "x ".repeat(450) + " gt_live_abc", 200), "ok " + "x ".repeat(98) + "x", "input past 4 times the limit is dropped first")
 	sdk.free()
 
 const MAX_STACK := 2000

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1] - 2026-11-28
+
+### Fixed
+
+- Error scrubbing follows contract version 7. A long random string with no digit (a mixed-case, base64 or word-list key) now becomes `[token]`; it was sent as written. A long name made of words (`_on_inventory_slot_gui_input`) is kept only in a call or stack frame (before `(`) or after `.` or `::`, and only when each part is under 32 characters. A long run with slashes is kept as a path only when it starts with `/` (`res://`, `user://`, `/Game/`) or ends in a real file extension of 1 to 6 letters or digits (`.gd`, `.umap`), and only when no folder or name part is 32 characters or longer or looks like a random id (`abc123def456`, `autosave_20261128`, `AB12`); a secret shaped like `ab12cd/ef34gh/...` was kept. A combining mark right after the `(` means no call, a folder with a doubled, leading or trailing `_` or `-` is not a path word, and the long-run rule now runs last, after the home folder and IP rules, as on the server. The rules now run in the server's exact order (email after the token rules, home folders before IP addresses), a URL loses its userinfo up to the last `@`, and an empty home folder name (`C:\Users\/...`) becomes `~`. Scrubbing twice gives the same text.
+- Error severity is unchanged: `push_error()` and engine errors are `error`, `push_warning()` and shader messages `warning`. It is now the reference every Ravensight SDK matches.
+
 ## [0.7.0] - 2026-11-21
 
 Needs a Ravensight server with `POST /identify` and `identify.salt` on the
