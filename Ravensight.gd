@@ -1129,9 +1129,16 @@ func _request_finished() -> void:
 	if _error_logger != null:
 		_error_logger.set("sdk_requests", _requests_in_flight)
 
-func _send_http(method: String, path: String, headers: Array, body: Variant, callback: Callable) -> void:
+## One request's HTTPRequest. It never follows a redirect: a 3xx answer is
+## returned as it is, so a screenshot upload is never sent on to another host.
+func _new_http_request() -> HTTPRequest:
 	var http := HTTPRequest.new()
 	http.timeout = REQUEST_TIMEOUT_SECONDS
+	http.max_redirects = 0
+	return http
+
+func _send_http(method: String, path: String, headers: Array, body: Variant, callback: Callable) -> void:
+	var http := _new_http_request()
 	add_child(http)
 	_request_started()
 	http.request_completed.connect(func(result: int, code: int, response_headers: PackedStringArray, response_body: PackedByteArray) -> void:
@@ -1141,7 +1148,6 @@ func _send_http(method: String, path: String, headers: Array, body: Variant, cal
 		callback.call(status, response_headers, response_body))
 	var http_method := HTTPClient.METHOD_POST if method == "POST" else (HTTPClient.METHOD_DELETE if method == "DELETE" else HTTPClient.METHOD_GET)
 	var url := path if path.begins_with("https://") else api_base() + path
-	http.max_redirects = 0
 	var err: int
 	if body is PackedByteArray:
 		err = http.request_raw(url, PackedStringArray(headers), http_method, body)
