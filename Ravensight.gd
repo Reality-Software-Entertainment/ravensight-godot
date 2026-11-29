@@ -487,6 +487,7 @@ var _error_tokens_at: float = -1.0
 var _trail: Array = []
 var _scrub_rules: Array = []
 var _jwt_rules: Array = []
+var _email_at: RegEx = null
 
 ## --- Playtest mode ------------------------------------------------------------
 ##
@@ -2066,10 +2067,11 @@ func _capture_logged_error(entry: Dictionary) -> void:
 		first_frame = "%s:%s" % [frames[0][1], frames[0][0]]
 	elif is_script:
 		first_frame = "%s:%s" % [file, entry.get("function", "")]
-	if _errors_captured >= ERROR_CAPTURE_MAX_PER_SESSION:
+	if _errors_captured >= ERROR_CAPTURE_MAX_PER_SESSION or _refill_error_tokens() < 1.0:
 		_trail_add(int(entry.get("ms", 0)), level, message)
 		return
-	# The caps come before the scrub, so a flood costs no scrub work.
+	# The caps come before the template and the scrub, so a flood costs no
+	# scrub work.
 	var key := "%s|%s|%s" % [error_type, _message_template(message), first_frame]
 	if _allow_capture(key):
 		var scrubbed := _scrub(message, MAX_ERROR_MESSAGE_CHARS)
@@ -2101,16 +2103,20 @@ func _allow_capture(key: String) -> bool:
 		return false
 	if int(_errors_by_key.get(key, 0)) >= ERROR_CAPTURE_MAX_PER_KEY:
 		return false
-	var t := _now()
-	if _error_tokens_at >= 0.0:
-		_error_tokens = minf(float(ERROR_CAPTURE_PER_MINUTE), _error_tokens + (t - _error_tokens_at) * ERROR_CAPTURE_PER_MINUTE / 60.0)
-	_error_tokens_at = t
-	if _error_tokens < 1.0:
+	if _refill_error_tokens() < 1.0:
 		return false
 	_error_tokens -= 1.0
 	_errors_captured += 1
 	_errors_by_key[key] = int(_errors_by_key.get(key, 0)) + 1
 	return true
+
+## Refills the token bucket to now and returns the tokens left.
+func _refill_error_tokens() -> float:
+	var t := _now()
+	if _error_tokens_at >= 0.0:
+		_error_tokens = minf(float(ERROR_CAPTURE_PER_MINUTE), _error_tokens + (t - _error_tokens_at) * ERROR_CAPTURE_PER_MINUTE / 60.0)
+	_error_tokens_at = t
+	return _error_tokens
 
 ## A new session (mobile, after the background timeout) gets fresh caps.
 func _reset_error_session() -> void:
@@ -2127,7 +2133,9 @@ func _reset_error_session() -> void:
 func _trail_add(ms: int, level: String, text: String) -> void:
 	if _error_logger == null or not _error_trail_enabled:
 		return
-	var line := "+%d %s %s" % [maxi(0, ms - _session_start_ms), level, _scrub(text.replace("\n", " ").replace("\r", " ").strip_edges(), TRAIL_LINE_CHARS)]
+	# Cut to 4 times the line limit before any copy, as the scrub would.
+	var cut := text.substr(0, TRAIL_LINE_CHARS * 4)
+	var line := "+%d %s %s" % [maxi(0, ms - _session_start_ms), level, _scrub(cut.replace("\n", " ").replace("\r", " ").strip_edges(), TRAIL_LINE_CHARS)]
 	_trail.append(line.substr(0, TRAIL_LINE_CHARS))
 	while _trail.size() > TRAIL_LINES:
 		_trail.pop_front()
@@ -2180,7 +2188,8 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			# A JWT: see _replace_jwts().
 			["\\beyJ", "[token]", 4],
 			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
-			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
+			# An email: see _replace_emails().
+			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 5],
 			# A home folder is the whole segment up to the next slash, quote,
 			# <, >, ':' or end of line, spaces included, possibly empty.
 			["[A-Za-z]:[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
@@ -2215,6 +2224,8 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 				out = _replace_matches(out, rule[0], rule[2])
 			4:
 				out = _replace_jwts(out, rule[0])
+			5:
+				out = _replace_emails(out, rule[0])
 			_:
 				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
@@ -2244,6 +2255,36 @@ func _replace_jwts(text: String, start_re: RegEx) -> String:
 			at = copied
 		else:
 			at = maxi((_jwt_rules[1] as RegEx).search(text, found.get_start()).get_end(), found.get_end())
+	if copied == 0:
+		return text
+	parts.append(text.substr(copied))
+	return "".join(parts)
+
+## The email rule: after each address, another may start exactly where it
+## ended, with no lookbehind for that one try (user@mail.com_admin@mail.com
+## is two addresses), then the search goes on (contract version 8).
+func _replace_emails(text: String, email_re: RegEx) -> String:
+	if _email_at == null:
+		_email_at = RegEx.new()
+		_email_at.compile("\\G[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+	var parts := PackedStringArray()
+	var copied := 0
+	var at := 0
+	while true:
+		var found := email_re.search(text, at)
+		if found == null:
+			break
+		parts.append(text.substr(copied, found.get_start() - copied))
+		parts.append("[email]")
+		var end := found.get_end()
+		while true:
+			var glued := _email_at.search(text, end)
+			if glued == null:
+				break
+			parts.append("[email]")
+			end = glued.get_end()
+		copied = end
+		at = end
 	if copied == 0:
 		return text
 	parts.append(text.substr(copied))
