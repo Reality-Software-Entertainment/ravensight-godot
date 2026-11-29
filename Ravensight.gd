@@ -2188,8 +2188,7 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			# A JWT: see _replace_jwts().
 			["\\beyJ", "[token]", 4],
 			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
-			# An email: see _replace_emails().
-			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 5],
+			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
 			# A home folder is the whole segment up to the next slash, quote,
 			# <, >, ':' or end of line, spaces included, possibly empty.
 			["[A-Za-z]:[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
@@ -2201,6 +2200,9 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			["(?:\\b" + hex + "{1,4}(?::" + hex + "{1,4}){0,6})?::(?:" + hex + "{1,4}(?::" + hex + "{1,4}){0,6}\\b)?", "[ip]", 1],
 			# Long base64 or hex runs: see _scrub_long_runs().
 			["", "", 2],
+			# An address glued to the end of an [email]: see
+			# _replace_glued_emails().
+			["", "", 5],
 			# An IPv4-mapped address (::ffff:1.2.3.4, already ::ffff:[ip]
 			# here) is one [ip] when it has "::". After the long runs, so it
 			# never starts inside one.
@@ -2225,7 +2227,7 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			4:
 				out = _replace_jwts(out, rule[0])
 			5:
-				out = _replace_emails(out, rule[0])
+				out = _replace_glued_emails(out)
 			_:
 				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
@@ -2260,31 +2262,31 @@ func _replace_jwts(text: String, start_re: RegEx) -> String:
 	parts.append(text.substr(copied))
 	return "".join(parts)
 
-## The email rule: after each address, another may start exactly where it
-## ended, with no lookbehind for that one try (user@mail.com_admin@mail.com
-## is two addresses), then the search goes on (contract version 8).
-func _replace_emails(text: String, email_re: RegEx) -> String:
+## After the long runs: at the end of each [email], another address may
+## start exactly there (user@mail.com_admin@mail.com); each one glued on
+## becomes [email] too (contract version 8). The email rule itself is
+## version 7's, so this only ever removes more.
+func _replace_glued_emails(text: String) -> String:
 	if _email_at == null:
 		_email_at = RegEx.new()
 		_email_at.compile("\\G[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
 	var parts := PackedStringArray()
 	var copied := 0
-	var at := 0
-	while true:
-		var found := email_re.search(text, at)
-		if found == null:
-			break
-		parts.append(text.substr(copied, found.get_start() - copied))
-		parts.append("[email]")
-		var end := found.get_end()
+	var at := text.find("[email]")
+	while at != -1:
+		var end := at + 7
+		var glued := 0
 		while true:
-			var glued := _email_at.search(text, end)
-			if glued == null:
+			var m := _email_at.search(text, end)
+			if m == null:
 				break
-			parts.append("[email]")
-			end = glued.get_end()
-		copied = end
-		at = end
+			glued += 1
+			end = m.get_end()
+		if glued > 0:
+			parts.append(text.substr(copied, at - copied))
+			parts.append("[email]".repeat(glued + 1))
+			copied = end
+		at = text.find("[email]", end)
 	if copied == 0:
 		return text
 	parts.append(text.substr(copied))

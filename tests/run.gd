@@ -2044,7 +2044,7 @@ func test_printed_lines_never_evict_errors() -> void:
 ## docs/errors/scrub-vectors.json: the server and every SDK must agree.
 func test_shared_scrub_vectors() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
-	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() == 128, "the fixture loads with exactly 128 cases")
+	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() == 132, "the fixture loads with exactly 132 cases")
 	check(doc is Dictionary and int(doc.get("version", 0)) == 8, "the fixture is contract version 8")
 	if not doc is Dictionary:
 		return
@@ -2075,7 +2075,7 @@ const MAX_STACK := 2000
 ## is counted in UTF-16 code units, like the server.
 func test_shared_scrub_timing() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
-	check(doc is Dictionary and doc.get("timing") is Dictionary and doc["timing"].get("cases") is Array and doc["timing"]["cases"].size() == 50, "the fixture has exactly 50 timing cases")
+	check(doc is Dictionary and doc.get("timing") is Dictionary and doc["timing"].get("cases") is Array and doc["timing"]["cases"].size() == 51, "the fixture has exactly 51 timing cases")
 	if not (doc is Dictionary and doc.get("timing") is Dictionary):
 		return
 	var timing: Dictionary = doc["timing"]
