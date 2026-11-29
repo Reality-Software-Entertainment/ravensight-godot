@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.0] - 2026-11-29
+
+Needs a Ravensight server that answers `positionSampling` on the settings
+and session answers; until then nothing is sampled.
+
+### Added
+
+- `sample_positions(getter: Callable)` and `stop_sampling_positions()` for Level heatmaps. The SDK reads `positionSampling.intervalSeconds` from the settings and session answers (2, 5, 10, 30 or 60; absent, 0, 1 or anything else is off) and, once per interval, calls the getter and queues one `rs_position` event with `rs_kind` `position`, `rs_x`, `rs_y` and `level` through `track_event()`. The getter returns `{"x", "y", "level"}` or `{"position": Vector2, "level"}`, or `null` for no sample. At most 3,600 samples a session, reset when a new session opens. Nothing without a key or consent, while tracking is off, or while the app is paused in the background or the web page is hidden. A misshapen answer or a getter whose object was freed sends nothing and warns once. A changed interval restarts the timer, 0 stops it, and leaving the tree stops sampling. `is_sampling_positions()` and `get_position_sample_seconds()` report the state.
+
 ## [0.7.1] - 2026-11-28
 
 ### Fixed
