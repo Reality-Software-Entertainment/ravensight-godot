@@ -486,6 +486,7 @@ var _error_tokens_at: float = -1.0
 ## The trail ring: at most TRAIL_LINES formatted lines, oldest first.
 var _trail: Array = []
 var _scrub_rules: Array = []
+var _jwt_rules: Array = []
 
 ## --- Playtest mode ------------------------------------------------------------
 ##
@@ -2167,7 +2168,8 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 		# The last two passes find "://" after a word that starts at a word
 		# boundary: ASCII letters, digits, "_", "+", ".", "-" and every
 		# character outside ASCII are word characters; the word may be empty.
-		var word := "A-Za-z0-9_+.\\-\\x{80}-\\x{10FFFF}"
+		# Every character outside ASCII counts, except white space.
+		var word := "A-Za-z0-9_+.\\-\\x{80}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}\\x{200B}-\\x{2027}\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}\\x{3001}-\\x{FEFE}\\x{FF00}-\\x{10FFFF}"
 		var hex := "[0-9A-Fa-f]"
 		var rules := [
 			# In the server's order. 1: version 7's URL rule. A URL loses any
@@ -2175,7 +2177,8 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			# and its fragment; a "(" does not end the query.
 			["(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)(?:[^" + ws + "/?#'\"<>]*@)?([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
 			["\\b[Bb][Ee][Aa][Rr][Ee][Rr][" + ws + "]+[A-Za-z0-9\\-._~+/]+=*", "[token]", 0],
-			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]", 0],
+			# A JWT: see _replace_jwts().
+			["\\beyJ", "[token]", 4],
 			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
 			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
 			# A home folder is the whole segment up to the next slash, quote,
@@ -2187,11 +2190,12 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 			# A compressed IPv6 address needs a digit, so a C++ scope such as
 			# Face::Add stays.
 			["(?:\\b" + hex + "{1,4}(?::" + hex + "{1,4}){0,6})?::(?:" + hex + "{1,4}(?::" + hex + "{1,4}){0,6}\\b)?", "[ip]", 1],
-			# An IPv4-mapped address (::ffff:1.2.3.4, already ::ffff:[ip]
-			# here) is one [ip] when it has "::".
-			["(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\\[ip\\]", "[ip]", 3],
 			# Long base64 or hex runs: see _scrub_long_runs().
 			["", "", 2],
+			# An IPv4-mapped address (::ffff:1.2.3.4, already ::ffff:[ip]
+			# here) is one [ip] when it has "::". After the long runs, so it
+			# never starts inside one.
+			["(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\\[ip\\]", "[ip]", 3],
 			# Last, after every "://": its user:password@, then its query and
 			# fragment, so contract version 8 only ever removes more than 7.
 			["(?<![" + word + "])([" + word + "]*://)[^" + ws + "/?#'\"<>]*@", "$1", 0],
@@ -2209,9 +2213,41 @@ func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 				out = _scrub_long_runs(out)
 			1, 3:
 				out = _replace_matches(out, rule[0], rule[2])
+			4:
+				out = _replace_jwts(out, rule[0])
 			_:
 				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
+
+## Version 7's JWT rule in linear time: at each "eyJ" after an ASCII word
+## boundary, the whole pattern is tried there; when it fails, every later
+## start in the same [A-Za-z0-9_-] segment would fail the same way, so the
+## search goes on after the segment (contract version 8).
+func _replace_jwts(text: String, start_re: RegEx) -> String:
+	if _jwt_rules.is_empty():
+		for pattern in ["\\GeyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "\\G[A-Za-z0-9_-]*"]:
+			var re := RegEx.new()
+			re.compile(pattern)
+			_jwt_rules.append(re)
+	var parts := PackedStringArray()
+	var copied := 0
+	var at := 0
+	while true:
+		var found := start_re.search(text, at)
+		if found == null:
+			break
+		var jwt := (_jwt_rules[0] as RegEx).search(text, found.get_start())
+		if jwt != null:
+			parts.append(text.substr(copied, found.get_start() - copied))
+			parts.append("[token]")
+			copied = jwt.get_end()
+			at = copied
+		else:
+			at = maxi((_jwt_rules[1] as RegEx).search(text, found.get_start()).get_end(), found.get_end())
+	if copied == 0:
+		return text
+	parts.append(text.substr(copied))
+	return "".join(parts)
 
 ## Replaces a match with [ip] when it qualifies: kind 1 (compressed IPv6)
 ## when it has a digit, kind 3 (IPv4-mapped) when it has "::".
