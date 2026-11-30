@@ -14,7 +14,7 @@
 extends Node
 
 ## The SDK version. Bumped with every tagged release.
-const VERSION := "0.7.1"
+const VERSION := "0.8.0"
 
 ## --- Signals -------------------------------------------------------------
 
@@ -486,6 +486,30 @@ var _error_tokens_at: float = -1.0
 ## The trail ring: at most TRAIL_LINES formatted lines, oldest first.
 var _trail: Array = []
 var _scrub_rules: Array = []
+var _jwt_rules: Array = []
+var _email_at: RegEx = null
+
+## Sampled positions for Level heatmaps. The game's switch arrives on the
+## settings and session answers as positionSampling: {intervalSeconds};
+## only POSITION_SAMPLE_SECONDS turn it on, anything else (absent, 0, 1) is
+## off. Nothing is sampled until the game also calls sample_positions().
+const POSITION_SAMPLE_SECONDS: Array[int] = [2, 5, 10, 30, 60]
+## The most position samples one session sends.
+const MAX_POSITION_SAMPLES: int = 3600
+## Seconds between samples from the latest answer, or 0 (off).
+var _position_sample_seconds: int = 0
+var _position_getter: Callable = Callable()
+var _position_getter_set: bool = false
+## _now() at which the next sample is due, or -1.0 while not sampling.
+var _position_next_at: float = -1.0
+## Samples sent in this session, and the session token they count against.
+var _position_count: int = 0
+var _position_count_token: String = ""
+var _position_shape_warned: bool = false
+var _position_freed_warned: bool = false
+## Set while the app is paused or hidden (NOTIFICATION_APPLICATION_PAUSED,
+## sent on mobile backgrounding and when a web page is hidden).
+var _app_paused: bool = false
 
 ## --- Playtest mode ------------------------------------------------------------
 ##
@@ -599,6 +623,10 @@ func _tick() -> void:
 		_flush_pending()
 	if _quitting and _quit_deadline >= 0.0 and t >= _quit_deadline:
 		_finish_quit()
+	if _position_next_at >= 0.0 and t >= _position_next_at:
+		# One sample per interval: a long frame never sends a burst.
+		_position_next_at = t + float(_position_sample_seconds)
+		_sample_position()
 
 ## Starts tracking once the SDK is ready and active: queues game_started
 ## (once per run) and runs the kill switch check if it has not run.
@@ -636,6 +664,7 @@ func _exit_tree() -> void:
 	_drain_error_logger()
 	_persist_queue()
 	_uninstall_error_logger()
+	stop_sampling_positions()
 
 func _notification(what: int) -> void:
 	match what:
@@ -652,6 +681,7 @@ func _notification(what: int) -> void:
 				# is queued, in case the app is about to be backgrounded.
 				_flush_pending(true)
 		NOTIFICATION_APPLICATION_PAUSED:
+			_app_paused = true
 			if _is_mobile():
 				_on_backgrounded()
 			else:
@@ -659,6 +689,7 @@ func _notification(what: int) -> void:
 					_send_health_once()
 				_flush_pending(true)
 		NOTIFICATION_APPLICATION_RESUMED:
+			_app_paused = false
 			if _is_mobile():
 				_on_foregrounded()
 		NOTIFICATION_APPLICATION_FOCUS_OUT:
@@ -1127,9 +1158,16 @@ func _request_finished() -> void:
 	if _error_logger != null:
 		_error_logger.set("sdk_requests", _requests_in_flight)
 
-func _send_http(method: String, path: String, headers: Array, body: Variant, callback: Callable) -> void:
+## One request's HTTPRequest. It never follows a redirect: a 3xx answer is
+## returned as it is, so a screenshot upload is never sent on to another host.
+func _new_http_request() -> HTTPRequest:
 	var http := HTTPRequest.new()
 	http.timeout = REQUEST_TIMEOUT_SECONDS
+	http.max_redirects = 0
+	return http
+
+func _send_http(method: String, path: String, headers: Array, body: Variant, callback: Callable) -> void:
+	var http := _new_http_request()
 	add_child(http)
 	_request_started()
 	http.request_completed.connect(func(result: int, code: int, response_headers: PackedStringArray, response_body: PackedByteArray) -> void:
@@ -1139,7 +1177,6 @@ func _send_http(method: String, path: String, headers: Array, body: Variant, cal
 		callback.call(status, response_headers, response_body))
 	var http_method := HTTPClient.METHOD_POST if method == "POST" else (HTTPClient.METHOD_DELETE if method == "DELETE" else HTTPClient.METHOD_GET)
 	var url := path if path.begins_with("https://") else api_base() + path
-	http.max_redirects = 0
 	var err: int
 	if body is PackedByteArray:
 		err = http.request_raw(url, PackedStringArray(headers), http_method, body)
@@ -1286,6 +1323,7 @@ func _on_settings_response(code: int, headers: PackedStringArray, body: PackedBy
 			_on_server_tracking_disabled()
 			return
 		_apply_error_capture_settings(parsed, true)
+		_apply_position_sampling(parsed)
 	elif code == 403 and error == "tracking_disabled":
 		_on_server_tracking_disabled()
 		return
@@ -1401,6 +1439,8 @@ func _on_session_response(code: int, headers: PackedStringArray, body: PackedByt
 			session_expires_at = _unix_now() + expires_in
 			_apply_error_capture_settings(parsed, false)
 			_adopt_session_extras(parsed)
+			_count_positions_for(session_token)
+			_apply_position_sampling(parsed)
 			_read_identify_salt(parsed)
 			_backoff_seconds = DEFAULT_RETRY_SECONDS
 			# A success ends any wait an explicit flush cut short.
@@ -1533,6 +1573,117 @@ func track_event_at(event_name: String, position: Vector2, data: Dictionary = {}
 		props.erase("rs_x")
 		props.erase("rs_y")
 	track_event(event_name, props)
+
+## --- Sampled positions for Level heatmaps ---------------------------------------
+
+## Samples where the player is, at the interval the game's settings give
+## (positionSampling.intervalSeconds on the settings and session answers:
+## 2, 5, 10, 30 or 60 seconds; absent or anything else is off, so nothing is
+## sent until the studio turns it on). `getter` takes no arguments and
+## returns {"x": float, "y": float, "level": String} in your game's own
+## world units (or {"position": Vector2, "level": String}), or null when
+## there is nothing to sample (a menu, a cutscene). Each sample is one
+## rs_position event with rs_kind "position", queued by track_event(), so
+## consent, the queue and batching apply. At most MAX_POSITION_SAMPLES a
+## session; none without a key or consent, while tracking is off, or while
+## the app is paused in the background or the web page is hidden. Calling it
+## again replaces the getter. Returns false when `getter` is not a valid
+## Callable.
+func sample_positions(getter: Callable) -> bool:
+	if not getter.is_valid():
+		return false
+	_position_getter = getter
+	_position_getter_set = true
+	_position_next_at = -1.0
+	_sync_position_timer()
+	return true
+
+## Stops sampling positions. Safe to call at any time.
+func stop_sampling_positions() -> void:
+	_position_getter = Callable()
+	_position_getter_set = false
+	_sync_position_timer()
+
+## True while samples are being scheduled: a getter is set, the game's
+## settings give an interval, and tracking is on.
+func is_sampling_positions() -> bool:
+	return _position_next_at >= 0.0
+
+## Seconds between samples from the latest settings or session answer, or 0.
+func get_position_sample_seconds() -> int:
+	return _position_sample_seconds
+
+## Reads positionSampling: {intervalSeconds} from a settings or session
+## answer. Absent, 0, 1 or any other value is off. A changed interval
+## restarts the timer; 0 stops it.
+func _apply_position_sampling(parsed: Variant) -> void:
+	var seconds := 0
+	var value = parsed.get("positionSampling") if parsed is Dictionary else null
+	if value is Dictionary:
+		var n = value.get("intervalSeconds")
+		if (n is int or n is float) and is_finite(float(n)) and float(n) == floorf(float(n)) and POSITION_SAMPLE_SECONDS.has(int(n)):
+			seconds = int(n)
+	if seconds != _position_sample_seconds:
+		_position_sample_seconds = seconds
+		_position_next_at = -1.0
+	_sync_position_timer()
+
+## Starts, restarts or stops the schedule to match the getter, the interval
+## and whether tracking is on.
+func _sync_position_timer() -> void:
+	var want := _position_getter_set and _position_sample_seconds > 0 and _is_ready and _is_active()
+	if not want:
+		_position_next_at = -1.0
+	elif _position_next_at < 0.0:
+		_position_next_at = _now() + float(_position_sample_seconds)
+
+## A new session starts a fresh count of samples. The first session of the
+## launch keeps what was sampled before it opened.
+func _count_positions_for(token: String) -> void:
+	if not _position_count_token.is_empty() and token != _position_count_token:
+		_position_count = 0
+	_position_count_token = token
+
+## One tick: asks the game where the player is and queues one sample.
+## GDScript has no exceptions: a getter whose object was freed is skipped
+## with one warning, and a script error inside the getter is reported by the
+## engine and returns null, which sends nothing.
+func _sample_position() -> bool:
+	if not _position_getter_set or not _is_ready or not _is_active():
+		return false
+	if _app_paused or _backgrounded_at > 0:
+		return false
+	if _position_count >= MAX_POSITION_SAMPLES:
+		return false
+	if not _position_getter.is_valid():
+		if not _position_freed_warned:
+			_position_freed_warned = true
+			push_warning("Ravensight: sample_positions: the getter's object was freed; no sample sent (further misses are not logged)")
+		return false
+	var position = _position_getter.call()
+	if position == null:
+		return false
+	var x = null
+	var y = null
+	var level = null
+	if position is Dictionary:
+		level = position.get("level")
+		var at = position.get("position")
+		if at is Vector2:
+			x = at.x
+			y = at.y
+		else:
+			x = position.get("x")
+			y = position.get("y")
+	var good_level: bool = (level is String or level is StringName) and not str(level).is_empty()
+	if not ((x is float or x is int) and (y is float or y is int) and is_finite(float(x)) and is_finite(float(y)) and good_level):
+		if not _position_shape_warned:
+			_position_shape_warned = true
+			push_warning("Ravensight: sample_positions: the getter must return {\"x\": float, \"y\": float, \"level\": String} with finite numbers and a level name, or null; no sample sent (further bad positions are not logged)")
+		return false
+	track_event("rs_position", {"rs_kind": "position", "rs_x": float(x), "rs_y": float(y), "level": str(level)})
+	_position_count += 1
+	return true
 
 ## Config is public game data, never secrets. Invalid/offline responses keep
 ## the last valid cache for this exact endpoint, key, player and build.
@@ -2065,10 +2216,11 @@ func _capture_logged_error(entry: Dictionary) -> void:
 		first_frame = "%s:%s" % [frames[0][1], frames[0][0]]
 	elif is_script:
 		first_frame = "%s:%s" % [file, entry.get("function", "")]
-	if _errors_captured >= ERROR_CAPTURE_MAX_PER_SESSION:
+	if _errors_captured >= ERROR_CAPTURE_MAX_PER_SESSION or _refill_error_tokens() < 1.0:
 		_trail_add(int(entry.get("ms", 0)), level, message)
 		return
-	# The caps come before the scrub, so a flood costs no scrub work.
+	# The caps come before the template and the scrub, so a flood costs no
+	# scrub work.
 	var key := "%s|%s|%s" % [error_type, _message_template(message), first_frame]
 	if _allow_capture(key):
 		var scrubbed := _scrub(message, MAX_ERROR_MESSAGE_CHARS)
@@ -2100,16 +2252,20 @@ func _allow_capture(key: String) -> bool:
 		return false
 	if int(_errors_by_key.get(key, 0)) >= ERROR_CAPTURE_MAX_PER_KEY:
 		return false
-	var t := _now()
-	if _error_tokens_at >= 0.0:
-		_error_tokens = minf(float(ERROR_CAPTURE_PER_MINUTE), _error_tokens + (t - _error_tokens_at) * ERROR_CAPTURE_PER_MINUTE / 60.0)
-	_error_tokens_at = t
-	if _error_tokens < 1.0:
+	if _refill_error_tokens() < 1.0:
 		return false
 	_error_tokens -= 1.0
 	_errors_captured += 1
 	_errors_by_key[key] = int(_errors_by_key.get(key, 0)) + 1
 	return true
+
+## Refills the token bucket to now and returns the tokens left.
+func _refill_error_tokens() -> float:
+	var t := _now()
+	if _error_tokens_at >= 0.0:
+		_error_tokens = minf(float(ERROR_CAPTURE_PER_MINUTE), _error_tokens + (t - _error_tokens_at) * ERROR_CAPTURE_PER_MINUTE / 60.0)
+	_error_tokens_at = t
+	return _error_tokens
 
 ## A new session (mobile, after the background timeout) gets fresh caps.
 func _reset_error_session() -> void:
@@ -2126,7 +2282,9 @@ func _reset_error_session() -> void:
 func _trail_add(ms: int, level: String, text: String) -> void:
 	if _error_logger == null or not _error_trail_enabled:
 		return
-	var line := "+%d %s %s" % [maxi(0, ms - _session_start_ms), level, _scrub(text.replace("\n", " ").replace("\r", " ").strip_edges(), TRAIL_LINE_CHARS)]
+	# Cut to 4 times the line limit before any copy, as the scrub would.
+	var cut := text.substr(0, TRAIL_LINE_CHARS * 4)
+	var line := "+%d %s %s" % [maxi(0, ms - _session_start_ms), level, _scrub(cut.replace("\n", " ").replace("\r", " ").strip_edges(), TRAIL_LINE_CHARS)]
 	_trail.append(line.substr(0, TRAIL_LINE_CHARS))
 	while _trail.size() > TRAIL_LINES:
 		_trail.pop_front()
@@ -2154,65 +2312,155 @@ func _first_captured_error_index() -> int:
 	return -1
 
 ## The contract's scrub, applied on the device before anything is queued.
-## The input is cut to 4 times `limit` first (some rules are slow on long
-## input) and the result to `limit`.
+## The input is cut to 4 times `limit` first (a huge log line never costs
+## more than a bounded scrub) and the result to `limit`. Contract version 8:
+## every rule is linear in its input. Patterns spell out both cases instead
+## of (?i): Godot's RegEx is in UTF mode, where a caseless "s" or "k" also
+## matches non-ASCII letters the server's patterns never match.
 func _scrub(text: String, limit: int = MAX_ERROR_STACK_CHARS) -> String:
 	if _scrub_rules.is_empty():
+		# The server's \s (JavaScript's white space), so every rule stops where
+		# the server's does. Godot's RegEx \b and \d are ASCII, like the server's.
+		var ws := "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
+		# The last two passes find "://" after a word that starts at a word
+		# boundary: ASCII letters, digits, "_", "+", ".", "-" and every
+		# character outside ASCII are word characters; the word may be empty.
+		# Every character outside ASCII counts, except white space.
+		var word := "A-Za-z0-9_+.\\-\\x{80}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}\\x{200B}-\\x{2027}\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}\\x{3001}-\\x{FEFE}\\x{FF00}-\\x{10FFFF}"
+		var hex := "[0-9A-Fa-f]"
 		var rules := [
-			# In the server's order. A URL loses any user:password@ (up to the
-			# last "@" before the path), then its query and fragment.
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#]*@", "$1"],
-			["(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s?#]*)[?#][^\\s]*", "$1"],
-			["(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]+", "[token]"],
-			["\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[token]"],
-			["\\bgt_[A-Za-z0-9_]+", "[token]"],
-			["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]"],
+			# In the server's order. 1: version 7's URL rule. A URL loses any
+			# user:password@ (up to the last "@" before the path), its query
+			# and its fragment; a "(" does not end the query.
+			["(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)(?:[^" + ws + "/?#'\"<>]*@)?([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
+			["\\b[Bb][Ee][Aa][Rr][Ee][Rr][" + ws + "]+[A-Za-z0-9\\-._~+/]+=*", "[token]", 0],
+			# A JWT: see _replace_jwts().
+			["\\beyJ", "[token]", 4],
+			["\\bgt_[A-Za-z0-9_]+", "[token]", 0],
+			["(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]", 0],
 			# A home folder is the whole segment up to the next slash, quote,
 			# <, >, ':' or end of line, spaces included, possibly empty.
-			["(?i)[A-Z]:[\\\\/](?:Users|Documents and Settings)[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~"],
-			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~"],
-			["\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "[ip]"],
-			# IPv6: the full eight groups, or a compressed form with "::". A
-			# match needs a digit, so a C++ scope such as Face::Add stays.
-			["ipv6:(?i)\\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}\\b|(?<![\\w:])::1\\b", "[ip]"],
-			# Long base64 or hex runs last, in the server's order: see
-			# _scrub_long_runs().
-			["", ""],
+			["[A-Za-z]:[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/][^/\\\\'\"<>:\\r\\n]*", "~", 0],
+			["/(?:Users|home)/[^/\\\\'\"<>:\\r\\n]*", "~", 0],
+			["\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b", "[ip]", 0],
+			["\\b(?:" + hex + "{1,4}:){7}" + hex + "{1,4}\\b", "[ip]", 0],
+			# A compressed IPv6 address needs a digit, so a C++ scope such as
+			# Face::Add stays.
+			["(?:\\b" + hex + "{1,4}(?::" + hex + "{1,4}){0,6})?::(?:" + hex + "{1,4}(?::" + hex + "{1,4}){0,6}\\b)?", "[ip]", 1],
+			# Long base64 or hex runs: see _scrub_long_runs().
+			["", "", 2],
+			# An address glued to the end of an [email]: see
+			# _replace_glued_emails().
+			["", "", 5],
+			# An IPv4-mapped address (::ffff:1.2.3.4, already ::ffff:[ip]
+			# here) is one [ip] when it has "::". After the long runs, so it
+			# never starts inside one.
+			["(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\\[ip\\]", "[ip]", 3],
+			# Last, after every "://": its user:password@, then its query and
+			# fragment, so contract version 8 only ever removes more than 7.
+			["(?<![" + word + "])([" + word + "]*://)[^" + ws + "/?#'\"<>]*@", "$1", 0],
+			["(?<![" + word + "])([" + word + "]*://)([^" + ws + "?#'\"<>]*)(?:[?#][^" + ws + "'\"<>]*)?", "$1$2", 0],
 		]
 		for r in rules:
 			var re := RegEx.new()
-			var pattern: String = r[0]
-			var needs_digit := pattern.begins_with("ipv6:")
-			if needs_digit:
-				pattern = pattern.substr(5)
-			if not pattern.is_empty():
-				re.compile(pattern)
-			_scrub_rules.append([re, r[1], needs_digit])
+			if not str(r[0]).is_empty():
+				re.compile(r[0])
+			_scrub_rules.append([re, r[1], r[2]])
 	var out := text.substr(0, limit * 4)
 	for rule in _scrub_rules:
-		if rule[1] == "":
-			out = _scrub_long_runs(out)
-		elif rule[2]:
-			out = _replace_with_digit(out, rule[0], rule[1])
-		else:
-			out = (rule[0] as RegEx).sub(out, rule[1], true)
+		match rule[2]:
+			2:
+				out = _scrub_long_runs(out)
+			1, 3:
+				out = _replace_matches(out, rule[0], rule[2])
+			4:
+				out = _replace_jwts(out, rule[0])
+			5:
+				out = _replace_glued_emails(out)
+			_:
+				out = (rule[0] as RegEx).sub(out, rule[1], true)
 	return out.substr(0, limit)
 
-## Replaces each match of `re` that contains a digit.
-func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String:
-	var out := ""
+## Version 7's JWT rule in linear time: at each "eyJ" after an ASCII word
+## boundary, the whole pattern is tried there; when it fails, every later
+## start in the same [A-Za-z0-9_-] segment would fail the same way, so the
+## search goes on after the segment (contract version 8).
+func _replace_jwts(text: String, start_re: RegEx) -> String:
+	if _jwt_rules.is_empty():
+		for pattern in ["\\GeyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "\\G[A-Za-z0-9_-]*"]:
+			var re := RegEx.new()
+			re.compile(pattern)
+			_jwt_rules.append(re)
+	var parts := PackedStringArray()
+	var copied := 0
+	var at := 0
+	while true:
+		var found := start_re.search(text, at)
+		if found == null:
+			break
+		var jwt := (_jwt_rules[0] as RegEx).search(text, found.get_start())
+		if jwt != null:
+			parts.append(text.substr(copied, found.get_start() - copied))
+			parts.append("[token]")
+			copied = jwt.get_end()
+			at = copied
+		else:
+			at = maxi((_jwt_rules[1] as RegEx).search(text, found.get_start()).get_end(), found.get_end())
+	if copied == 0:
+		return text
+	parts.append(text.substr(copied))
+	return "".join(parts)
+
+## After the long runs: at the end of each [email], another address may
+## start exactly there (user@mail.com_admin@mail.com); each one glued on
+## becomes [email] too (contract version 8). The email rule itself is
+## version 7's, so this only ever removes more.
+func _replace_glued_emails(text: String) -> String:
+	if _email_at == null:
+		_email_at = RegEx.new()
+		_email_at.compile("\\G[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+	var parts := PackedStringArray()
+	var copied := 0
+	var at := text.find("[email]")
+	while at != -1:
+		var end := at + 7
+		var glued := 0
+		while true:
+			var m := _email_at.search(text, end)
+			if m == null:
+				break
+			glued += 1
+			end = m.get_end()
+		if glued > 0:
+			parts.append(text.substr(copied, at - copied))
+			parts.append("[email]".repeat(glued + 1))
+			copied = end
+		at = text.find("[email]", end)
+	if copied == 0:
+		return text
+	parts.append(text.substr(copied))
+	return "".join(parts)
+
+## Replaces a match with [ip] when it qualifies: kind 1 (compressed IPv6)
+## when it has a digit, kind 3 (IPv4-mapped) when it has "::".
+func _replace_matches(text: String, re: RegEx, kind: int) -> String:
+	var parts := PackedStringArray()
 	var at := 0
 	for m in re.search_all(text):
 		var hit := m.get_string()
-		out += text.substr(at, m.get_start() - at)
-		var has_digit := false
-		for ch in hit:
-			if ch >= "0" and ch <= "9":
-				has_digit = true
-				break
-		out += replacement if has_digit else hit
+		parts.append(text.substr(at, m.get_start() - at))
+		var replace := false
+		if kind == 3:
+			replace = hit.contains("::")
+		else:
+			for ch in hit:
+				if ch >= "0" and ch <= "9":
+					replace = true
+					break
+		parts.append("[ip]" if replace else hit)
 		at = m.get_end()
-	return out + text.substr(at)
+	parts.append(text.substr(at))
+	return "".join(parts)
 
 ## A run of 32 or more base64 characters becomes [token] unless it is a
 ## name or a path (contract version 7, ported from the server's
@@ -2230,20 +2478,21 @@ func _replace_with_digit(text: String, re: RegEx, replacement: String) -> String
 ## outside the run alphabet.
 func _scrub_long_runs(text: String) -> String:
 	if _long_run_rules.is_empty():
-		for pattern in ["[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
+		for pattern in ["(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}", "[0-9/]", "^[a-z0-9]+$", "^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$", "^[A-Z0-9]{1,6}$", "^[^0-9]*[0-9]{0,4}$", "^\\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])", "[A-Z]", "[0-9]"]:
 			var re := RegEx.new()
 			re.compile(pattern)
 			_long_run_rules.append(re)
-	var out := ""
+	var parts := PackedStringArray()
 	var at := 0
 	for m in (_long_run_rules[0] as RegEx).search_all(text):
 		var run := m.get_string()
 		var start := m.get_start()
-		out += text.substr(at, start - at)
+		parts.append(text.substr(at, start - at))
 		var before := text.substr(maxi(0, start - 2), mini(2, start))
-		out += run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]"
+		parts.append(run if _keep_long_run(run, before, text.substr(m.get_end(), 8)) else "[token]")
 		at = m.get_end()
-	return out + text.substr(at)
+	parts.append(text.substr(at))
+	return "".join(parts)
 
 ## True for a name or a path; `before` is the two characters before the run,
 ## `after` the eight after it.
@@ -2397,6 +2646,7 @@ func _update_reason() -> void:
 		_status_reason = reason
 		status_changed.emit(reason)
 	_update_error_capture()
+	_sync_position_timer()
 
 func _is_active() -> bool:
 	return enabled and not _player_opted_out and not _killed and not _playtest_blocked and not _no_key and not _key_refused

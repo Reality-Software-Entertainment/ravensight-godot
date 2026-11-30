@@ -24,6 +24,12 @@ func _run() -> void:
 	var tests := [
 		"test_report_screenshot_retry",
 		"test_report_rejects_unsafe_storage",
+		"test_upload_host_vectors",
+		"test_upload_host_length_limit",
+		"test_upload_host_built_in_lists",
+		"test_report_refused_upload_host_sends_nothing",
+		"test_report_upload_redirect_is_a_failure",
+		"test_requests_never_follow_redirects",
 		"test_config_cache_and_exposure",
 		"test_config_scope_and_consent",
 		"test_config_invalid_and_stale",
@@ -126,6 +132,7 @@ func _run() -> void:
 		"test_printed_lines_never_evict_errors",
 		"test_shared_scrub_vectors",
 		"test_scrub_cuts_long_input_fast",
+		"test_shared_scrub_timing",
 		"test_event_timestamps_are_milliseconds",
 		"test_cold_launch_marker_in_milliseconds",
 		"test_error_rule_1_gameplay_before_captures",
@@ -193,6 +200,20 @@ func _run() -> void:
 		"test_campaign_link_from_search_vectors",
 		"test_campaign_link_web_reads_page_once",
 		"test_campaign_link_native_never_reads_page",
+		"test_positions_off_by_default",
+		"test_positions_on_from_session_answer",
+		"test_positions_event_name_and_data",
+		"test_positions_settings_change_restarts_and_zero_stops",
+		"test_positions_bad_intervals_are_off",
+		"test_positions_cap_and_reset_on_new_session",
+		"test_positions_need_consent",
+		"test_positions_need_a_key",
+		"test_positions_stop_while_inactive",
+		"test_positions_stop_while_backgrounded_or_hidden",
+		"test_positions_null_getter_sends_nothing",
+		"test_positions_freed_getter_warns_once",
+		"test_positions_bad_shape_warns_once",
+		"test_positions_stop_and_exit_tree",
 	]
 	# RAVENSIGHT_TEST=name1,name2 runs only those tests.
 	var only := OS.get_environment("RAVENSIGHT_TEST")
@@ -315,7 +336,7 @@ func test_api_base_forms() -> void:
 	eq(fresh.api_url, "https://api.ravensight.io", "default api_url is the bare host")
 	eq(Fake.REQUEST_TIMEOUT_SECONDS, 15.0, "request timeout")
 	eq(fresh.max_queue_size, 500, "default queue cap")
-	eq(Fake.VERSION, "0.7.1", "version constant")
+	eq(Fake.VERSION, "0.8.0", "version constant")
 	var plain: Node = load("res://Ravensight.gd").new()
 	eq(plain.ingest_key, "", "default ingest_key is empty")
 	eq(plain.consent, "opt_out", "default consent")
@@ -1239,7 +1260,7 @@ func test_session_request_carries_sdk() -> void:
 	var sdk := start()
 	sdk.answer(200, {"trackingEnabled": true})
 	var body = JSON.parse_string(sdk.requests[1]["body"])
-	eq(body["sdk"], "godot/0.7.1", "sdk name and version on session create")
+	eq(body["sdk"], "godot/0.8.0", "sdk name and version on session create")
 
 func test_track_purchase_properties() -> void:
 	var sdk := start()
@@ -1576,19 +1597,21 @@ func test_report_screenshot_retry() -> void:
 	var payload = JSON.parse_string(original)
 	check(payload.image and payload.bytes > 0 and payload.sha256.length() == 64, "image metadata before reservation")
 	sdk.answer(201, {"id": "submission", "status": "pending"})
-	sdk.answer(200, {"url": "https://storage.example/upload", "fields": {"key": "image", "policy": "signed"}})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image", "policy": "signed"}})
 	var upload: Dictionary = sdk.unanswered()[0]
 	eq(upload.headers.size(), 1, "storage only has multipart content type")
 	check(upload.body is PackedByteArray, "storage uses binary multipart")
 	sdk.answer(503, {})
+	eq(reports.last_failure_code, "upload_failed", "a failed upload answer is upload_failed")
 	reports.retry_report()
 	eq(sdk.unanswered()[0].body, original, "retry preserves client ID timestamp hash and body")
 	sdk.answer(201, {"id": "submission", "status": "pending"})
-	sdk.answer(200, {"url": "https://storage.example/upload", "fields": {"key": "image"}})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image"}})
 	sdk.answer(204, {})
 	eq(sdk.unanswered()[0].path, "/reports/submission/finalize", "successful upload is finalized")
 	sdk.answer(200, {"status": "complete", "reportId": "report"})
 	eq(submitted, ["report"], "deduplicated complete receipt emitted")
+	eq(reports.last_failure_code, "", "no failure code after success")
 
 func test_report_rejects_unsafe_storage() -> void:
 	var sdk := started_with_session()
@@ -1601,10 +1624,95 @@ func test_report_rejects_unsafe_storage() -> void:
 	sdk.answer(200, {"url": "http://storage.example/upload", "fields": {"key": "image"}})
 	eq(sdk.unanswered().size(), 0, "insecure storage rejected without text fallback")
 	eq(failures.size(), 1, "upload failure surfaced")
+	eq(reports.last_failure_code, "invalid_upload", "plain http is a refused address")
 	sdk.session_token = "changed"
 	reports.retry_report()
 	eq(sdk.unanswered().size(), 0, "retry cannot rebind to another session")
 	eq(failures.size(), 2, "scope change surfaced")
+	eq(reports.last_failure_code, "report_session_changed", "scope change has its code")
+
+## tests/upload-host-vectors.json is copied unchanged from the platform repo's
+## docs/files-domain/upload-host-vectors.json (upload host check, version 1).
+func _upload_vectors() -> Dictionary:
+	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/upload-host-vectors.json"))
+	return doc if doc is Dictionary else {}
+
+func test_upload_host_vectors() -> void:
+	var doc := _upload_vectors()
+	check(int(doc.get("version", 0)) == 1, "the fixture is check version 1")
+	check(doc.get("cases") is Array and doc["cases"].size() >= 40, "the fixture loads with its cases")
+	if not doc.get("cases") is Array:
+		return
+	var reports = load("res://RavensightReports.gd")
+	var legacy := [str(doc["testLegacyHostSha256"])]
+	for c in doc["cases"]:
+		eq(reports.upload_url_allowed(c["url"], doc["allowedHosts"], legacy), bool(c["ok"]), "vector '%s'" % c["name"])
+
+func test_upload_host_length_limit() -> void:
+	var doc := _upload_vectors()
+	var reports = load("res://RavensightReports.gd")
+	var limit := int(doc.get("maxLength", 0))
+	eq(limit, 8192, "the fixture names the length limit")
+	var prefix := "https://files.ravensight.io/"
+	var at_limit := prefix + "a".repeat(limit - prefix.length())
+	eq(at_limit.length(), limit, "the long address is exactly the limit")
+	check(reports.upload_url_allowed(at_limit), "an address of exactly the limit is allowed")
+	check(not reports.upload_url_allowed(at_limit + "a"), "one character over the limit is refused")
+	check(not reports.upload_url_allowed(null), "a missing address is refused")
+	check(not reports.upload_url_allowed(42), "an address that is not text is refused")
+
+func test_upload_host_built_in_lists() -> void:
+	var doc := _upload_vectors()
+	var reports = load("res://RavensightReports.gd")
+	eq(reports.UPLOAD_HOSTS, doc.get("allowedHosts"), "built-in allowed hosts match the fixture")
+	eq(reports.LEGACY_UPLOAD_HOST_SHA256, doc.get("legacyHostSha256"), "built-in legacy digests match the fixture")
+	check(reports.upload_url_allowed("https://files.ravensight.io/reports/"), "the defaults allow our host")
+	check(not reports.upload_url_allowed("https://" + str(doc.get("testLegacyHost", "")) + "/"), "the test legacy host is not built in")
+
+## A grant naming a host outside the check: the storage request is never made
+## and the existing upload failure is reported.
+func test_report_refused_upload_host_sends_nothing() -> void:
+	for url in ["https://files.ravensight.io.example.com/upload", "https://example.com@files.ravensight.io/", "https://storage.example/upload"]:
+		var sdk := started_with_session()
+		var reports = load("res://RavensightReports.gd").new()
+		sdk.add_child(reports)
+		var failures: Array = []
+		reports.report_failed.connect(func(reason): failures.append(reason))
+		reports.submit_report("Broken door", Image.create(2, 2, false, Image.FORMAT_RGB8))
+		sdk.answer(201, {"id": "submission", "status": "pending"})
+		var before := sdk.requests.size()
+		sdk.answer(200, {"url": url, "fields": {"key": "image"}})
+		eq(sdk.requests.size(), before, "no storage request for %s" % url)
+		eq(sdk.unanswered().size(), 0, "nothing waiting for %s" % url)
+		eq(failures, ["Screenshot upload failed. Retry or send text only."], "the upload failure is surfaced for %s" % url)
+		eq(reports.last_failure_code, "invalid_upload", "a refused address is invalid_upload for %s" % url)
+		root.remove_child(sdk)
+		sdk.free()
+
+## A 3xx answer to the storage form is a failed upload, never finalized.
+func test_report_upload_redirect_is_a_failure() -> void:
+	var sdk := started_with_session()
+	var reports = load("res://RavensightReports.gd").new()
+	sdk.add_child(reports)
+	var failures: Array = []
+	reports.report_failed.connect(func(reason): failures.append(reason))
+	reports.submit_report("Broken door", Image.create(2, 2, false, Image.FORMAT_RGB8))
+	sdk.answer(201, {"id": "submission", "status": "pending"})
+	sdk.answer(200, {"url": "https://files.ravensight.io/upload", "fields": {"key": "image"}})
+	var before := sdk.requests.size()
+	sdk.answer(302, "", ["Location: https://example.com/elsewhere"])
+	eq(sdk.requests.size(), before, "the redirect is not followed and nothing is finalized")
+	eq(failures, ["Screenshot upload failed. Retry or send text only."], "a redirect is a failed upload")
+	eq(reports.last_failure_code, "upload_failed", "a redirect answer is upload_failed")
+
+## Every request, the storage upload included, is made by an HTTPRequest that
+## follows no redirect.
+func test_requests_never_follow_redirects() -> void:
+	var sdk := make()
+	var http: HTTPRequest = sdk._new_http_request()
+	eq(http.max_redirects, 0, "redirects are never followed")
+	http.free()
+	sdk.free()
 
 # --- automatic error capture ----------------------------------------------------
 
@@ -2043,14 +2151,15 @@ func test_printed_lines_never_evict_errors() -> void:
 ## docs/errors/scrub-vectors.json: the server and every SDK must agree.
 func test_shared_scrub_vectors() -> void:
 	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
-	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() >= 70, "the fixture loads with at least 70 cases")
-	check(doc is Dictionary and int(doc.get("version", 0)) == 7, "the fixture is contract version 7")
+	check(doc is Dictionary and doc.get("cases") is Array and doc["cases"].size() == 132, "the fixture loads with exactly 132 cases")
+	check(doc is Dictionary and int(doc.get("version", 0)) == 8, "the fixture is contract version 8")
 	if not doc is Dictionary:
 		return
 	var sdk := make()
 	for c in doc["cases"]:
 		eq(sdk._scrub(str(c["in"])), str(c["out"]), "vector '%s'" % c["name"])
 		eq(sdk._scrub(sdk._scrub(str(c["in"]))), sdk._scrub(str(c["in"])), "vector '%s' is idempotent" % c["name"])
+		eq(sdk._scrub(str(c["out"])), str(c["out"]), "vector '%s' output scrubs to itself" % c["name"])
 	sdk.free()
 
 func test_scrub_cuts_long_input_fast() -> void:
@@ -2067,6 +2176,33 @@ func test_scrub_cuts_long_input_fast() -> void:
 	sdk.free()
 
 const MAX_STACK := 2000
+
+## Contract version 8: every rule is linear. Each `timing` case in the shared
+## vectors file is scrubbed whole (no cut) within its time limit. The length
+## is counted in UTF-16 code units, like the server.
+func test_shared_scrub_timing() -> void:
+	var doc = JSON.parse_string(FileAccess.get_file_as_string("res://tests/scrub-vectors.json"))
+	check(doc is Dictionary and doc.get("timing") is Dictionary and doc["timing"].get("cases") is Array and doc["timing"]["cases"].size() == 51, "the fixture has exactly 51 timing cases")
+	if not (doc is Dictionary and doc.get("timing") is Dictionary):
+		return
+	var timing: Dictionary = doc["timing"]
+	var length := int(timing["length"])
+	var max_ms := int(timing["max_ms"])
+	var sdk := make()
+	for c in timing["cases"]:
+		var unit := str(c["repeat"])
+		var units := 0
+		for i in unit.length():
+			units += 2 if unit.unicode_at(i) > 0xFFFF else 1
+		var input := str(c["prefix"]) + unit.repeat(ceili(float(length) / units)) + str(c["suffix"])
+		var started := Time.get_ticks_msec()
+		var out := sdk._scrub(input, input.length() + 16)
+		var took := Time.get_ticks_msec() - started
+		check(took < max_ms, "timing '%s' scrubs in %d ms (limit %d)" % [c["name"], took, max_ms])
+		if OS.get_environment("SCRUB_TIMING_LOG") != "":
+			print("timing %s %d ms" % [c["name"], took])
+		check(out is String, "timing '%s' returns text" % c["name"])
+	sdk.free()
 
 # --- delivery contract: persisted queue, origin, signing, gzip, refusals -------
 
@@ -3499,3 +3635,292 @@ func test_campaign_link_native_never_reads_page() -> void:
 	sdk.answer_all_ok()
 	eq(_session_links(sdk), ["-"], "a native build never reads a page address")
 	eq(sdk.page_search_reads, 0, "and never asks for one")
+
+
+# --- sampled positions ------------------------------------------------------------
+
+## A getter whose object can be freed, for the GDScript stand-in of a throw.
+class Spot extends Object:
+	func where() -> Dictionary:
+		return {"x": 1.0, "y": 2.0, "level": "yard"}
+
+## Started with the settings answer giving `seconds` (or no field when
+## `seconds` is null), a session open and game_started delivered.
+func sampling_session(seconds: Variant, props: Dictionary = {}, session_extra: Dictionary = {}) -> Fake:
+	var sdk := start(props)
+	var settings := {"trackingEnabled": true}
+	if seconds != null:
+		settings["positionSampling"] = {"intervalSeconds": seconds}
+	sdk.answer(200, settings)
+	var session := {"token": "tok_first", "expiresIn": 86400}
+	if seconds != null:
+		session["positionSampling"] = {"intervalSeconds": seconds}
+	session.merge(session_extra, true)
+	sdk.answer(201, session)
+	sdk.answer_all_ok()
+	return sdk
+
+## Position samples queued or sent so far (answers every open request first,
+## so nothing is counted twice).
+func positions(sdk: Fake) -> int:
+	sdk.answer_all_ok()
+	return sent_count(sdk, "rs_position") + queued_names(sdk).count("rs_position")
+
+func _here() -> Variant:
+	return {"x": 3.5, "y": -2.0, "level": "cave_2"}
+
+func test_positions_off_by_default() -> void:
+	var sdk := started_with_session()
+	check(sdk.sample_positions(_here), "the getter is accepted")
+	eq(sdk.get_position_sample_seconds(), 0, "no interval without the answer")
+	check(not sdk.is_sampling_positions(), "not sampling")
+	for i in 30:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "no samples while the game's settings say nothing")
+	eq(Fake.POSITION_SAMPLE_SECONDS, [2, 5, 10, 30, 60], "the allowed intervals")
+	eq(Fake.MAX_POSITION_SAMPLES, 3600, "the per session cap")
+
+func test_positions_on_from_session_answer() -> void:
+	# The settings answer says nothing; the session answer turns it on.
+	var sdk := start()
+	sdk.answer(200, {"trackingEnabled": true})
+	sdk.answer(201, {"token": "t1", "expiresIn": 86400, "positionSampling": {"intervalSeconds": 5}})
+	sdk.answer_all_ok()
+	eq(sdk.get_position_sample_seconds(), 5, "interval read from the session answer")
+	sdk.sample_positions(_here)
+	check(sdk.is_sampling_positions(), "sampling")
+	sdk.advance(4.0)
+	eq(positions(sdk), 0, "nothing before the first interval")
+	sdk.advance(1.0)
+	eq(positions(sdk), 1, "one sample at 5 seconds")
+	sdk.advance(5.0)
+	sdk.advance(5.0)
+	eq(positions(sdk), 3, "one per interval")
+	sdk.advance(60.0)
+	eq(positions(sdk), 4, "a long frame sends one sample, never a burst")
+
+func test_positions_event_name_and_data() -> void:
+	var sdk := sampling_session(2, {"flush_interval": 100000.0})
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	eq(last_name(sdk), "rs_position", "event name")
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 3.5, "rs_y": -2.0, "level": "cave_2"}, "event data exactly")
+	sdk.sample_positions(func(): return {"position": Vector2(7, 8), "level": &"yard"})
+	sdk.advance(2.0)
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 7.0, "rs_y": 8.0, "level": "yard"}, "a Vector2 position and a StringName level")
+	eq(typeof(last_data(sdk)["rs_x"]), TYPE_FLOAT, "rs_x is a float")
+	sdk.sample_positions(func(): return {"x": 4, "y": 0, "level": "pit"})
+	sdk.advance(2.0)
+	eq(last_data(sdk), {"rs_kind": "position", "rs_x": 4.0, "rs_y": 0.0, "level": "pit"}, "whole numbers are sent as floats")
+	sdk.flush()
+	var sent: Dictionary = {}
+	for r in sdk.requests:
+		if r["path"] == "/track/batch":
+			for e in sdk.events_in(r):
+				if e["event"] == "rs_position":
+					sent = e["data"]
+	eq(sent.get("rs_kind"), "position", "rs_kind on the wire")
+	eq(float(sent.get("rs_x")), 4.0, "rs_x on the wire")
+	check(sent.has("rs_event_id"), "an event id like every other event")
+
+func test_positions_settings_change_restarts_and_zero_stops() -> void:
+	var sdk := sampling_session(10)
+	sdk.sample_positions(_here)
+	sdk.advance(8.0)
+	# A later settings answer (a re-check) changes the interval: the timer restarts.
+	sdk._on_settings_response(200, PackedStringArray(), JSON.stringify({"trackingEnabled": true, "positionSampling": {"intervalSeconds": 5}}).to_utf8_buffer())
+	eq(sdk.get_position_sample_seconds(), 5, "new interval")
+	sdk.advance(4.0)
+	eq(positions(sdk), 0, "restarted: the old 10 second tick does not fire at 10")
+	sdk.advance(1.0)
+	eq(positions(sdk), 1, "first sample 5 seconds after the change")
+	# The same interval again keeps the schedule.
+	sdk.advance(3.0)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 5}})
+	sdk.advance(2.0)
+	eq(positions(sdk), 2, "an unchanged interval does not restart")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 0}})
+	check(not sdk.is_sampling_positions(), "0 stops")
+	for i in 10:
+		sdk.advance(5.0)
+	eq(positions(sdk), 2, "nothing after 0")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	sdk.advance(2.0)
+	eq(positions(sdk), 3, "on again without calling sample_positions again")
+	sdk._apply_position_sampling({})
+	check(not sdk.is_sampling_positions(), "an answer without the field is off")
+
+func test_positions_bad_intervals_are_off() -> void:
+	var sdk := started_with_session()
+	sdk.sample_positions(_here)
+	for bad in [1, 0, 3, 5.5, -5, 120, "5", null, true]:
+		sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": bad}})
+		eq(sdk.get_position_sample_seconds(), 0, "interval %s is off" % str(bad))
+	sdk._apply_position_sampling({"positionSampling": 5})
+	eq(sdk.get_position_sample_seconds(), 0, "a bare number is off")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 30.0}})
+	eq(sdk.get_position_sample_seconds(), 30, "a whole number parsed as a float is on")
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 1}})
+	for i in 10:
+		sdk.advance(1.0)
+	eq(positions(sdk), 0, "1 second is off: no samples")
+
+func test_positions_cap_and_reset_on_new_session() -> void:
+	var sdk := sampling_session(2, {"mobile": true})
+	sdk.sample_positions(_here)
+	for i in Fake.MAX_POSITION_SAMPLES + 20:
+		sdk.advance(2.0)
+		if i % 50 == 0:
+			sdk.answer_all_ok()
+	eq(positions(sdk), Fake.MAX_POSITION_SAMPLES, "at most 3,600 samples in one session")
+	# A new session opens (back from the background past the timeout).
+	sdk.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	sdk.fake_unix += 1800
+	sdk.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	sdk.answer(202, {})
+	eq(sdk.unanswered()[0]["path"], "/session", "a new session opens")
+	sdk.answer(201, {"token": "tok_second", "expiresIn": 86400, "positionSampling": {"intervalSeconds": 2}})
+	var before := positions(sdk)
+	sdk.advance(2.0)
+	sdk.advance(2.0)
+	eq(positions(sdk) - before, 2, "the count starts over in the new session")
+	# A session answer without the field turns sampling off.
+	sdk._drop_session()
+	sdk.flush()
+	eq(sdk.unanswered()[0]["path"], "/session", "a third session opens")
+	sdk.answer(201, {"token": "tok_third", "expiresIn": 86400})
+	check(not sdk.is_sampling_positions(), "a session answer without positionSampling is off")
+
+func test_positions_need_consent() -> void:
+	var sdk := start({"consent": "opt_in"})
+	sdk.sample_positions(_here)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	check(not sdk.is_sampling_positions(), "not sampling before the yes")
+	for i in 10:
+		sdk.advance(2.0)
+	eq(sdk.pending_events.size(), 0, "nothing queued without consent")
+	eq(sdk.requests.size(), 0, "nothing sent without consent")
+	# Opting out stops a running sampler.
+	var on := sampling_session(2)
+	on.sample_positions(_here)
+	on.advance(2.0)
+	eq(positions(on), 1, "sampling before the opt-out")
+	on.set_tracking_enabled(false)
+	check(not on.is_sampling_positions(), "the opt-out stops sampling")
+	for i in 5:
+		on.advance(2.0)
+	eq(on.pending_events.size(), 0, "nothing after the opt-out")
+
+func test_positions_need_a_key() -> void:
+	var sdk := start({"ingest_key": "", "optional": true})
+	sdk.sample_positions(_here)
+	sdk._apply_position_sampling({"positionSampling": {"intervalSeconds": 2}})
+	for i in 10:
+		sdk.advance(2.0)
+	check(not sdk.is_sampling_positions(), "never sampling without a key")
+	eq(sdk.pending_events.size(), 0, "nothing queued")
+	eq(sdk.requests.size(), 0, "nothing sent")
+
+func test_positions_stop_while_inactive() -> void:
+	var sdk := sampling_session(2)
+	sdk.sample_positions(_here)
+	sdk.set_enabled(false)
+	check(not sdk.is_sampling_positions(), "set_enabled(false) stops sampling")
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "nothing while disabled")
+	sdk.set_enabled(true)
+	sdk.answer_all_ok()
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "back on with the game")
+	sdk._on_server_tracking_disabled()
+	check(not sdk.is_sampling_positions(), "the kill switch stops sampling")
+
+func test_positions_stop_while_backgrounded_or_hidden() -> void:
+	var phone := sampling_session(2, {"mobile": true})
+	phone.sample_positions(_here)
+	phone.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	for i in 5:
+		phone.advance(2.0)
+	eq(positions(phone), 0, "nothing while in the background")
+	phone.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	phone.advance(2.0)
+	eq(positions(phone), 1, "sampling again once back")
+	var page := sampling_session(2, {"web": true})
+	page.sample_positions(_here)
+	page.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	for i in 5:
+		page.advance(2.0)
+	eq(positions(page), 0, "nothing while the page is hidden")
+	page.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	page.advance(2.0)
+	eq(positions(page), 1, "sampling again when shown")
+	var desk := sampling_session(2)
+	desk.sample_positions(_here)
+	desk.notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+	desk.advance(2.0)
+	eq(positions(desk), 1, "focus loss on desktop is not a pause")
+
+func test_positions_null_getter_sends_nothing() -> void:
+	var sdk := sampling_session(2)
+	check(not sdk.sample_positions(Callable()), "an empty Callable is refused")
+	check(not sdk.is_sampling_positions(), "and nothing starts")
+	sdk.sample_positions(func(): return null)
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "a null position sends nothing")
+	check(not sdk._position_shape_warned, "null is not a bad shape")
+
+func test_positions_freed_getter_warns_once() -> void:
+	# GDScript has no exceptions: a getter whose object is gone is the stand-in.
+	var sdk := sampling_session(2)
+	var spot := Spot.new()
+	check(sdk.sample_positions(Callable(spot, "where")), "accepted while valid")
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "sampled while the object lives")
+	spot.free()
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 1, "nothing once the object is freed")
+	check(sdk._position_freed_warned, "warned once")
+	check(sdk.is_sampling_positions(), "the game keeps running and the timer stays")
+
+func test_positions_bad_shape_warns_once() -> void:
+	var sdk := sampling_session(2)
+	var bad: Array = [
+		Vector2(1, 2),
+		"cave",
+		{"x": 1.0, "y": 2.0},
+		{"x": 1.0, "y": 2.0, "level": ""},
+		{"x": 1.0, "y": 2.0, "level": 7},
+		{"x": NAN, "y": 2.0, "level": "a"},
+		{"x": 1.0, "y": INF, "level": "a"},
+		{"x": "1", "y": 2.0, "level": "a"},
+		{"position": Vector2(NAN, 0), "level": "a"},
+	]
+	for value in bad:
+		var v = value
+		sdk.sample_positions(func(): return v)
+		sdk.advance(2.0)
+	eq(positions(sdk), 0, "no sample for any bad shape")
+	check(sdk._position_shape_warned, "warned")
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	eq(positions(sdk), 1, "a good position afterwards is sent")
+
+func test_positions_stop_and_exit_tree() -> void:
+	var sdk := sampling_session(2)
+	sdk.sample_positions(_here)
+	sdk.advance(2.0)
+	sdk.stop_sampling_positions()
+	check(not sdk.is_sampling_positions(), "stopped")
+	for i in 5:
+		sdk.advance(2.0)
+	eq(positions(sdk), 1, "nothing after stop")
+	sdk.sample_positions(_here)
+	check(sdk.is_sampling_positions(), "started again")
+	root.remove_child(sdk)
+	check(not sdk.is_sampling_positions(), "leaving the tree stops sampling")
+	sdk.advance(2.0)
+	eq(queued_names(sdk).count("rs_position"), 0, "nothing after leaving the tree")
+	sdk.free()

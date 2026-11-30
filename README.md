@@ -76,6 +76,8 @@ It is safe to call from any autoload, even before Ravensight's own
 | --- | --- |
 | `track_event(name, data = {})` | Queue an event. |
 | `track_event_at(name, position, data = {})` | Queue an event with a `Vector2` position for Level heatmaps. See Positions for Level heatmaps. |
+| `sample_positions(getter)` | Sample where the player is, once per interval, when the game's settings turn it on. Returns `false` for an invalid `Callable`. See Sampled positions. |
+| `stop_sampling_positions()` | Stop sampling positions. |
 | `flush()` | Send what is queued now instead of waiting for the timer. Cuts a backoff wait short; a server's Retry-After wait still holds. |
 | `quit(exit_code = 0)` | Send `game_exited` and the queue, then quit. Call it from your own Quit button instead of `get_tree().quit()`. |
 | `submit_feedback(message, category = "", rating = 0)` | Send player feedback. `category` is optional and one of `FEEDBACK_CATEGORIES`: `bug`, `suggestion`, `complaint`, `praise`, `playtest`, `other`. `rating` is 0 to leave it out, or a whole number from 1 to 5. Needs an open session. |
@@ -313,6 +315,7 @@ key and none of these options.
 | 0.6.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `track_event_at()` sends positions as `rs_x` and `rs_y` for Level heatmaps. |
 | 0.7.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `identify()` and `reset_identity()`. Needs the API's identify support (`POST /identify` and `identify.salt` on the session answer); an API without it gets no identify request. Campaign links: `campaignLink` on the session, which an API without campaign links ignores. |
 | 0.7.1 | 4.x (CI on 4.5-stable) | `/api/v1` | Scrub contract 7: long secrets with no digit, and slashed secrets shaped like paths, become `[token]`. |
+| 0.8.0 | 4.x (CI on 4.5-stable) | `/api/v1` | `sample_positions()` for Level heatmaps (needs an API that answers `positionSampling`; an API without it never turns sampling on). Scrub contract 8: a URL joined to the word before it loses its query and password, IPv4-mapped IPv6 becomes one `[ip]`, and every scrub rule runs in linear time. Screenshot uploads only go to Ravensight's own file host. |
 
 ## Levels and deaths
 
@@ -351,6 +354,39 @@ sent. `rs_x` and `rs_y` win over the same keys in `data`, and your dictionary
 is not changed. If a component is `NAN` or `INF`, the event is still sent,
 without `rs_x` and `rs_y`. Level heatmaps read `rs_x` and `rs_y` first, then
 plain `x` and `y`, so events you already send with `x` and `y` keep working.
+
+## Sampled positions
+
+`sample_positions(getter)` shows where players spend their time on a Level
+heatmap. Give it a `Callable` that returns where the player is, in your
+game's own world units, with the level name, or `null` when there is nothing
+to sample (a menu, a cutscene):
+
+```gdscript
+func _ready() -> void:
+	Ravensight.sample_positions(func():
+		if not is_instance_valid(player):
+			return null
+		return {"position": player.global_position, "level": current_level})
+```
+
+`{"x": float, "y": float, "level": String}` works too. It is off by default:
+the studio turns it on in the game's settings and picks how often, every 2,
+5, 10, 30 or 60 seconds. Until then the SDK never calls your getter. Each
+sample is one `rs_position` event with `rs_kind` `position`, `rs_x`, `rs_y`
+and `level`, sent like any other event, so it is one event on the event
+meter: at every 5 seconds, an hour of play is 720 events. Turning it off in
+the settings stops the samples, also for builds already shipped.
+
+- At most 3,600 samples a session; the count starts over with a new session.
+- Nothing without a key or the player's consent, while tracking is off, while
+  the app is in the background or the web page is hidden.
+- A getter that returns something else (no level, a `NAN`) sends nothing and
+  logs one warning. A getter whose object was freed is skipped the same way.
+  An error inside your getter is reported by the engine and sends nothing;
+  the game keeps running.
+- Calling it again replaces the getter. `stop_sampling_positions()` stops it,
+  and so does the SDK leaving the tree.
 
 ## Typed events
 
@@ -434,8 +470,10 @@ long random strings become `[token]` with or without a digit. A file path
 such as `res://addons/inventory2/slot.gd` or `Assets/Slot.cs` is kept unless
 one of its folders looks like a random id; a long function name made of
 words such as `_on_inventory_slot_pressed` is kept in a stack frame or a
-call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, home
-folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment.
+call; a relative folder with no file extension is not kept; IP addresses become `[ip]`, IPv6
+short forms included (`::1`, `fe80::1`, `::ffff:1.2.3.4`), home
+folders (the whole name, spaces included) become `~`, and a URL loses any `user:password@`, its query and its fragment,
+even when it is joined to the word before it.
 
 **Bounded spend.** One captured error is one event on your usage meter.
 Each session captures at most 30 errors, 3 of the same error (same type,
@@ -738,7 +776,27 @@ $Ravensight/Reports.retry_report()
 Images are copied, resized to at most 1600 pixels on the longest edge and encoded
 as JPEG below 1,000,000 bytes. Redact private content before submission. The
 server also validates and sanitizes images. Uploads use a presigned HTTPS form;
-no SDK key or session token is sent to storage. The helper polls finalization for
+no SDK key or session token is sent to storage. The form is sent only to
+Ravensight's own file host (or today's storage host until the switch); any other
+address is refused before anything is sent and the report fails with the usual
+upload failure. Uploads never follow a redirect.
+
+`report_failed` still carries only a message. To tell failures apart, read
+`last_failure_code` on the reports node when the signal arrives. It is set
+before every `report_failed` and cleared when an attempt starts or succeeds:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_upload` | The upload address was refused; nothing was sent. |
+| `upload_failed` | The upload was answered with anything but a 2xx, a redirect included. |
+| `report_session_changed` | The session, device or endpoint changed, or tracking was turned off. |
+| `no_session` | No session could be opened. |
+| `report_failed` | The report server refused the request or could not be reached. |
+| `invalid_response` | The report server's answer could not be read. |
+| `report_canceled` | The screenshot could not be saved. |
+
+It is empty for a refused screenshot (empty or too large), a report that is
+still processing, and a text-only send that may already be saved. The helper polls finalization for
 up to 70 seconds; a timeout is pending, not success. Retry retains the client ID,
 capture time, hash and session. Identity changes or revoked consent stop retries
 instead of creating another paid report. Retry state is memory-only; keep the
