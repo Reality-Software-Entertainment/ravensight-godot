@@ -23,7 +23,7 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
-	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes"]:
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes"]:
 		_current = t
 		Engine.time_scale = 1.0
 		await call(t)
@@ -80,17 +80,29 @@ func test_requests() -> void:
 
 func test_sessions() -> void:
 	for session in vectors["sessions"]:
-		var core: PC.Core = PC.Core.new()
+		# A session with "handler": true runs with a recording game handler
+		# that accepts until a handler_refuses step says otherwise.
+		var rec := {"refuses": false, "last": null}
+		var recorder := func(s: float) -> bool:
+			rec["last"] = s
+			return not rec["refuses"]
+		var core: PC.Core = PC.Core.new(1.0, recorder) if session.get("handler", false) else PC.Core.new()
 		var held: Array = []
 		for step in session["steps"]:
 			var label: String = session["name"] + ": " + JSON.stringify(step)
-			if step.has("frame"):
+			if step.has("handler_refuses"):
+				rec["refuses"] = step["handler_refuses"]
+			elif step.has("expect_handler_scale"):
+				check(rec["last"] != null and same(rec["last"], step["expect_handler_scale"]), "%s (handler last asked %s)" % [label, rec["last"]])
+			elif step.has("frame"):
 				core.frame(float(step["frame"]["real_ms"]), float(step["frame"].get("scaled_ms", -1.0)))
 				held.append_array(core.take())
 			elif step.has("request"):
 				var answer: Variant = core.handle(step["request"])
 				if step["expect"] is String:
 					check(answer == null, label)
+				elif step["expect"].has("error"):
+					check(answer is Dictionary and answer.has("error") and int(answer["error"]["code"]) == int(step["expect"]["error"]), label)
 				else:
 					check(answer is Dictionary and answer.has("result"), label)
 					if answer is Dictionary and answer.has("result"):
@@ -123,6 +135,17 @@ func test_sessions() -> void:
 				check(same(core.engine_scale(), step["expect_engine_scale"]), label)
 			else:
 				check(false, "unknown step " + label)
+
+func test_hello_modes() -> void:
+	var rows := 0
+	for c in vectors["hello_modes"]["cases"]:
+		if not c["engine_clock"]:
+			continue
+		rows += 1
+		var got: Dictionary = PC.hello_mode(true, c["handler"], c["unscaled_time_stops"])
+		var want: Dictionary = c["expect"]
+		check(got["pause_mode"] == want["pause_mode"] and got["unscaled_time"] == want["unscaled_time"] and got["capabilities"] == want["capabilities"], "%s: %s" % [c["name"], got])
+	check(rows == 3, "three engine clock rows")
 
 func test_refused_handler() -> void:
 	var core: PC.Core = PC.Core.new(1.0, func(_s: float) -> bool: return false)
@@ -251,6 +274,53 @@ func test_live_session() -> void:
 	check(not node.is_connected_to_runner(), "and the channel is closed for good")
 	node.queue_free()
 	made[0].stop()
+
+## A game handler that refuses to resume: the watchdog still ends the pause,
+## says handler_refused, and the next pause asks the handler again.
+func test_live_refusing_handler() -> void:
+	var asked: Array = []
+	var rec := {"refuse": false}
+	var server := TCPServer.new()
+	server.listen(0, "127.0.0.1")
+	var node: Node = PC.new()
+	node.port = server.get_local_port()
+	node.nonce = NONCE
+	node.run_id = "run_live"
+	node.sdk_version = "test"
+	node.handler = func(s: float) -> bool:
+		asked.append(s)
+		return not rec["refuse"]
+	root.add_child(node)
+	var until := Time.get_ticks_msec() + 3000
+	while not server.is_connection_available() and Time.get_ticks_msec() < until:
+		await process_frame
+	var peer: StreamPeerTCP = server.take_connection() if server.is_connection_available() else null
+	check(peer != null, "the game connected")
+	if peer == null:
+		return
+	var buf := [PackedByteArray()]
+	var hello: Variant = await _read_line(peer, buf)
+	check(hello["params"]["pause_mode"] == "callback", "a handler says callback")
+	await _prove(peer, buf, hello)
+	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "pause", "params": {"timeout_ms": 1000}})
+	var a1: Variant = await _read_line(peer, buf)
+	check(a1["result"]["paused"] == true and asked == [0.0] and Engine.time_scale == 1.0, "the handler paused, the engine scale untouched")
+	rec["refuse"] = true
+	var note: Variant = await _read_line(peer, buf, 3000)
+	check(note is Dictionary and note.get("method") == "auto_resumed" and note["params"]["handler_refused"] == true, "the watchdog resumes and says the handler refused: %s" % [note])
+	check(asked == [0.0, 1.0], "the handler was asked once for the running scale: %s" % [asked])
+	_write(peer, {"jsonrpc": "2.0", "id": 2, "method": "state"})
+	var a2: Variant = await _read_line(peer, buf)
+	check(a2["result"]["paused"] == false and same(a2["result"]["scale"], 1.0) and node.core.engine_scale() == 1.0, "the state runs again")
+	rec["refuse"] = false
+	_write(peer, {"jsonrpc": "2.0", "id": 3, "method": "pause"})
+	var a3: Variant = await _read_line(peer, buf)
+	check(a3["result"]["paused"] == true and asked.back() == 0.0 and asked.size() == 3, "the next pause asks the handler again: %s" % [asked])
+	peer.disconnect_from_host()
+	await _wait_ms(200)
+	check(asked.back() == 1.0 and not node.is_connected_to_runner(), "losing the runner asks the handler for the running scale")
+	node.queue_free()
+	server.stop()
 
 func test_runner_garbage_closes_and_resumes() -> void:
 	var made: Array = await _connect()

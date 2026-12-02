@@ -114,6 +114,17 @@ static func verify_runner_answer(message: Variant, key_hex: String, game_challen
 		return ""
 	return proof(key_hex, "game", runner_challenge)
 
+## The hello's pause_mode, unscaled_time and capabilities (the vectors'
+## hello_modes). Godot always has an engine clock; the other arguments keep
+## the rule whole: "none" (no engine clock, no handler) says unknown and
+## lists nothing, whatever the game declared.
+static func hello_mode(engine_clock: bool, hooked: bool, stops: bool) -> Dictionary:
+	if hooked:
+		return {"pause_mode": "callback", "unscaled_time": "stops" if stops else "keeps_running", "capabilities": CAPABILITIES.duplicate()}
+	if engine_clock:
+		return {"pause_mode": "engine", "unscaled_time": "keeps_running", "capabilities": CAPABILITIES.duplicate()}
+	return {"pause_mode": "none", "unscaled_time": "unknown", "capabilities": []}
+
 ## Whether the channel may start: all three variables, a valid control
 ## string, a desktop platform, and the game has not switched it off.
 static func should_activate(env: Dictionary, platform: String, switched_off: bool) -> bool:
@@ -154,6 +165,9 @@ func _apply_scale(scale: float) -> bool:
 	if handler.is_valid():
 		var ok: Variant = handler.call(scale)
 		if not (ok is bool and ok):
+			# The game's own scale is now unknown (a watchdog resume moves on
+			# without it), so the next change always reaches the handler.
+			_applied_scale = -1.0
 			return false
 	else:
 		Engine.time_scale = scale
@@ -237,6 +251,7 @@ func _flush() -> void:
 
 func _hello() -> Dictionary:
 	var info := Engine.get_version_info()
+	var mode := hello_mode(true, handler.is_valid(), unscaled_time_stops)
 	return {"jsonrpc": "2.0", "id": 0, "method": "hello", "params": {
 		"protocol": PROTOCOL,
 		"game_challenge": _game_challenge,
@@ -244,9 +259,9 @@ func _hello() -> Dictionary:
 		"sdk": "godot",
 		"sdk_version": sdk_version,
 		"engine": "Godot %s.%s.%s" % [info.get("major", 0), info.get("minor", 0), info.get("patch", 0)],
-		"capabilities": CAPABILITIES,
-		"pause_mode": "callback" if handler.is_valid() else "engine",
-		"unscaled_time": "stops" if handler.is_valid() and unscaled_time_stops else "keeps_running",
+		"capabilities": mode["capabilities"],
+		"pause_mode": mode["pause_mode"],
+		"unscaled_time": mode["unscaled_time"],
 		"clock_ms": core.clock_ms,
 		"frame": core.frames,
 	}}
@@ -432,14 +447,21 @@ class Core:
 			elif real_now - float(advance["start_real"]) >= float(advance["guard"]):
 				_finish_advance(true)
 		elif paused and watchdog_at >= 0.0 and real_now >= watchdog_at:
-			_move(false, scale)
+			var refused := _force_resume(scale)
 			watchdog_at = -1.0
-			out.append({"jsonrpc": "2.0", "method": "auto_resumed", "params": {"reason": "timeout", "clock_ms": clock_ms}})
+			out.append({"jsonrpc": "2.0", "method": "auto_resumed", "params": {"reason": "timeout", "clock_ms": clock_ms, "handler_refused": refused}})
+
+	## Ends a pause whatever the game answers (contract section 4, rules 1
+	## and 2): the handler is asked once, and the state runs at new_scale
+	## even when it refuses. Returns true when it refused or failed.
+	func _force_resume(new_scale: float) -> bool:
+		var refused := not _move(false, new_scale)
+		paused = false
+		scale = new_scale
+		return refused
 
 	## The runner is gone: the game's own clock comes back, whatever it was told.
 	func disconnect_runner() -> void:
 		advance = {}
 		watchdog_at = -1.0
-		if not _move(false, initial_scale):
-			paused = false
-			scale = initial_scale
+		_force_resume(initial_scale)

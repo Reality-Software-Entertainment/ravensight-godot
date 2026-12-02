@@ -5,6 +5,7 @@
 ### Added
 
 - Playtest pause hook (`RavensightPlaytestControl.gd`, optional, beside `Ravensight.gd`). When the Ravensight playtest runner launches the game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` on a desktop platform, the SDK connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it) and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` (run this much game time, then pause) and `state`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in every player's build, on web and mobile, and with `playtest_control = false`. `set_playtest_time_handler()` lets a game with its own clock take over from `Engine.time_scale`. Sends nothing to Ravensight. Tests run the shared vectors and a live loopback session.
+- A pause that times out, or a runner that goes away, now always ends the pause, even when the game's time handler refuses the running scale. The `auto_resumed` notice says `handler_refused`, and the next pause asks the handler again. The hello's `pause_mode`, `unscaled_time` and `capabilities` come from one function checked against the shared vectors.
 
 ## [0.8.0] - 2026-11-29
 

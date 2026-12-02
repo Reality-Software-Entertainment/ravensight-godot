@@ -711,7 +711,10 @@ for a moment after each input, and slow it down.
   sent to Ravensight and nothing is charged.
 - **A pause always ends.** After 30 seconds without word from the runner the
   game resumes by itself, and it resumes at once if the runner goes away.
-  The runner can never set a scale above 1.
+  Your handler (below) is asked once for the running scale; if it returns
+  `false`, the SDK still leaves the paused state and tells the runner, so
+  only your own code can keep your game still. The runner can never set a
+  scale above 1.
 - **How it pauses.** `Engine.time_scale = 0`, and `Engine.time_scale = s`
   for slow motion; your own scale comes back when the runner lets go.
   Anything driven by real time (a UI tween set to ignore the time scale,
