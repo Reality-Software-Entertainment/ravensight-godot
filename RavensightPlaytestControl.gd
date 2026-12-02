@@ -34,6 +34,9 @@ var nonce: String = ""
 var handler: Callable = Callable()
 ## True when the game said nothing driven by real time moves while paused.
 var unscaled_time_stops: bool = false
+## A game's 3D view provider (contract section 9): func() -> Dictionary or
+## null. Read when the hello is sent and on each state request that asks.
+var view_provider: Callable = Callable()
 
 var core: Core = null
 var _peer: StreamPeerTCP = null
@@ -117,12 +120,16 @@ static func verify_runner_answer(message: Variant, key_hex: String, game_challen
 ## The hello's pause_mode, unscaled_time and capabilities (the vectors'
 ## hello_modes). Godot always has an engine clock; the other arguments keep
 ## the rule whole: "none" (no engine clock, no handler) says unknown and
-## lists nothing, whatever the game declared.
-static func hello_mode(engine_clock: bool, hooked: bool, stops: bool) -> Dictionary:
+## lists nothing, whatever the game declared. With a view provider,
+## "view3d" follows "state" (vectors view3d.hello), never in a "none" hello.
+static func hello_mode(engine_clock: bool, hooked: bool, stops: bool, view: bool = false) -> Dictionary:
+	var caps: Array = CAPABILITIES.duplicate()
+	if view:
+		caps.append("view3d")
 	if hooked:
-		return {"pause_mode": "callback", "unscaled_time": "stops" if stops else "keeps_running", "capabilities": CAPABILITIES.duplicate()}
+		return {"pause_mode": "callback", "unscaled_time": "stops" if stops else "keeps_running", "capabilities": caps}
 	if engine_clock:
-		return {"pause_mode": "engine", "unscaled_time": "keeps_running", "capabilities": CAPABILITIES.duplicate()}
+		return {"pause_mode": "engine", "unscaled_time": "keeps_running", "capabilities": caps}
 	return {"pause_mode": "none", "unscaled_time": "unknown", "capabilities": []}
 
 ## Whether the channel may start: all three variables, a valid control
@@ -140,6 +147,7 @@ func _ready() -> void:
 	_initial_scale = Engine.time_scale if Engine.time_scale > 0.0 else 1.0
 	_applied_scale = _initial_scale
 	core = Core.new(_initial_scale, _apply_scale)
+	core.view_provider = view_provider
 	_last_real_us = Time.get_ticks_usec()
 
 func _process(delta: float) -> void:
@@ -251,7 +259,7 @@ func _flush() -> void:
 
 func _hello() -> Dictionary:
 	var info := Engine.get_version_info()
-	var mode := hello_mode(true, handler.is_valid(), unscaled_time_stops)
+	var mode := hello_mode(true, handler.is_valid(), unscaled_time_stops, view_provider.is_valid())
 	return {"jsonrpc": "2.0", "id": 0, "method": "hello", "params": {
 		"protocol": PROTOCOL,
 		"game_challenge": _game_challenge,
@@ -288,6 +296,12 @@ func _close() -> void:
 func _exit_tree() -> void:
 	_close()
 
+## Sets or clears (an invalid Callable) the game's 3D view provider.
+func set_view_provider(provider: Callable) -> void:
+	view_provider = provider
+	if core != null:
+		core.view_provider = provider
+
 ## Whether the channel is connected and authenticated. Tests and diagnostics.
 func is_connected_to_runner() -> bool:
 	return _authed and not _dead
@@ -315,6 +329,8 @@ class Core:
 	var advance: Dictionary = {}
 	var out: Array = []
 	var apply: Callable
+	## The game's 3D view provider, or an invalid Callable for none.
+	var view_provider: Callable = Callable()
 
 	func _init(start_scale: float = 1.0, apply_scale: Callable = Callable()) -> void:
 		scale = start_scale
@@ -418,9 +434,16 @@ class Core:
 				advance = {"id": id, "ms": ms, "timeout": t, "start_clock": clock_ms, "start_real": real_now, "guard": float(ms) / scale + GUARD_EXTRA}
 				return null
 			"state":
+				var wants_view: Variant = params.get("view3d", false)
+				if params.has("view3d") and not (wants_view is bool):
+					return _error(id, -32602, "view3d must be true or false")
 				if paused and watchdog_at >= 0.0:
 					_arm(timeout_ms)
-				return _ok(id)
+				var result := state()
+				# The 3D view: only with a provider; one that fails answers null.
+				if wants_view and view_provider.is_valid():
+					result["view3d"] = View3d.answer(view_provider)
+				return {"jsonrpc": "2.0", "id": id, "result": result}
 			_:
 				return _error(id, -32601, "unknown method")
 
@@ -465,3 +488,119 @@ class Core:
 		advance = {}
 		watchdog_at = -1.0
 		_force_resume(initial_scale)
+
+
+## The 3D view for a playtest (contract section 9, "What an SDK sends";
+## vectors view3d.encode). A view is a Dictionary with the wire's keys:
+## camera {position, forward, up, obstructed, obstructed_by}, player {name,
+## position, velocity, grounded, against_wall} or absent, world {min, max} or
+## absent, game_paused. Vectors are Vector3 or Arrays of three numbers, in
+## metres with Y up. Nothing here leaves the machine but the runner's socket.
+class View3d:
+	const MAX_BYTES := 4096
+	const MAX_NAME_CHARS := 64
+	const MAX_ABS := 1000000.0
+	const MIN_DIRECTION := 0.000001
+	const DECIMALS := 3
+
+	var bad: bool = false
+
+	## Rounded to 3 decimals, half away from zero, never -0.
+	static func round3(value: float) -> float:
+		var r: float = signf(value) * floorf(absf(value) * 1000.0 + 0.5) / 1000.0
+		return 0.0 if r == 0.0 else r
+
+	## No control characters (below U+0020, and U+007F), at most 64 code points.
+	static func clean_name(value: Variant) -> String:
+		if not (value is String or value is StringName):
+			return ""
+		var text := String(value)
+		var out := ""
+		var count := 0
+		for i in text.length():
+			var c := text.unicode_at(i)
+			if c < 0x20 or c == 0x7f:
+				continue
+			if count >= MAX_NAME_CHARS:
+				break
+			out += String.chr(c)
+			count += 1
+		return out
+
+	## Three finite numbers within the cap, rounded; marks the view bad otherwise.
+	func _numbers(value: Variant) -> Array:
+		var raw: Array = []
+		if value is Vector3 or value is Vector3i:
+			raw = [float(value.x), float(value.y), float(value.z)]
+		elif value is Array and value.size() == 3:
+			for n in value:
+				if not (n is float or n is int):
+					bad = true
+					return [0.0, 0.0, 0.0]
+				raw.append(float(n))
+		else:
+			bad = true
+			return [0.0, 0.0, 0.0]
+		for n in raw:
+			if not is_finite(n) or absf(n) > MAX_ABS:
+				bad = true
+				return [0.0, 0.0, 0.0]
+		return raw
+
+	func _vector(value: Variant) -> Array:
+		var v := _numbers(value)
+		return [round3(v[0]), round3(v[1]), round3(v[2])]
+
+	func _unit(value: Variant) -> Array:
+		var v := _numbers(value)
+		if bad:
+			return [0.0, 0.0, 0.0]
+		var length := sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+		if not is_finite(length) or length < MIN_DIRECTION:
+			bad = true
+			return [0.0, 0.0, 0.0]
+		return [round3(v[0] / length), round3(v[1] / length), round3(v[2] / length)]
+
+	## The view3d Dictionary to answer, or null when there is no view to send.
+	static func encode(raw: Variant) -> Variant:
+		if not (raw is Dictionary) or not (raw.get("camera") is Dictionary):
+			return null
+		var check := View3d.new()
+		var c: Dictionary = raw["camera"]
+		var obstructed: bool = c.get("obstructed") is bool and c["obstructed"]
+		var camera := {"position": check._vector(c.get("position")), "forward": check._unit(c.get("forward")), "up": check._unit(c.get("up")), "obstructed": obstructed}
+		if obstructed:
+			var by := clean_name(c.get("obstructed_by"))
+			if not by.is_empty():
+				camera["obstructed_by"] = by
+		var out := {"camera": camera}
+		if raw.get("player") is Dictionary:
+			var p: Dictionary = raw["player"]
+			var name := clean_name(p.get("name"))
+			out["player"] = {
+				"name": name if not name.is_empty() else "player",
+				"position": check._vector(p.get("position")),
+				"velocity": check._vector(p.get("velocity")),
+				"grounded": p.get("grounded") is bool and p["grounded"],
+				"against_wall": p.get("against_wall") is bool and p["against_wall"],
+			}
+		if raw.get("world") is Dictionary:
+			var lo := check._vector(raw["world"].get("min"))
+			var hi := check._vector(raw["world"].get("max"))
+			if lo[0] <= hi[0] and lo[1] <= hi[1] and lo[2] <= hi[2]:
+				out["world"] = {"min": lo, "max": hi}
+		out["game_paused"] = raw.get("game_paused") is bool and raw["game_paused"]
+		if check.bad:
+			return null
+		if JSON.stringify(out).to_utf8_buffer().size() > MAX_BYTES:
+			return null
+		return out
+
+	## Calls the provider for a state request: its encoded view, or null when
+	## it gives null, something that is not a Dictionary, or an invalid
+	## Callable (GDScript has no exceptions; a script error in the provider
+	## returns null to here and so answers null too).
+	static func answer(provider: Callable) -> Variant:
+		if not provider.is_valid():
+			return null
+		return encode(provider.call())

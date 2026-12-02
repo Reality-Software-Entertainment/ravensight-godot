@@ -3687,6 +3687,7 @@ func _log_once(key: String, message: String, warning: bool) -> void:
 var _playtest_control: Node = null
 var _playtest_time_handler: Callable = Callable()
 var _playtest_unscaled_time_stops: bool = false
+var _playtest_view_provider: Callable = Callable()
 
 ## For a game with its own clock: the pause hook calls handler(scale) with
 ## the scale to run at (0 means paused) instead of setting Engine.time_scale,
@@ -3700,6 +3701,29 @@ func set_playtest_time_handler(handler: Callable, unscaled_time_stops: bool = fa
 	if _playtest_control != null:
 		_playtest_control.handler = handler
 		_playtest_control.unscaled_time_stops = unscaled_time_stops
+
+## Offers the playtest runner this game's 3D view through the pause hook,
+## so a playtest can spot a player stuck on geometry or fallen out of the
+## world, a camera inside a wall or upside down, and moves that get nowhere.
+## provider() returns null when there is no 3D view right now, or a
+## Dictionary in metres with Y up:
+##   {"camera": {"position": v, "forward": v, "up": v, "obstructed": bool,
+##     "obstructed_by": "name"},
+##    "player": {"name": "Player", "position": v, "velocity": v,
+##     "grounded": bool, "against_wall": bool},
+##    "world": {"min": v, "max": v}, "game_paused": bool}
+## where each v is a Vector3 or an Array of three numbers; "player",
+## "world" and "obstructed_by" may be left out. Anything else it returns
+## counts as no view. It runs only when the runner asks, and only the runner
+## that launched the game on this machine reads it; nothing is sent to
+## Ravensight. Register it before the SDK's _ready() so the first hello
+## offers it. An invalid Callable (Callable()) removes it. For runs through
+## the playtest driver addon the addon reads the view itself; this provider
+## is for runs through the pause hook.
+func set_playtest_view_provider(provider: Callable) -> void:
+	_playtest_view_provider = provider
+	if _playtest_control != null:
+		_playtest_control.set_view_provider(provider)
 
 ## The node running the pause hook, or null when this run has none.
 func playtest_control_node() -> Node:
@@ -3745,5 +3769,6 @@ func _start_playtest_control() -> void:
 	node.nonce = parsed["nonce"]
 	node.handler = _playtest_time_handler
 	node.unscaled_time_stops = _playtest_unscaled_time_stops
+	node.view_provider = _playtest_view_provider
 	_playtest_control = node
 	add_child(node)

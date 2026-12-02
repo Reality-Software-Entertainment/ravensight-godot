@@ -731,6 +731,51 @@ func _set_clock(scale: float) -> bool:
 	return true
 ```
 
+### 3D view for the playtest
+
+A 3D game can also let the runner read its camera, its player and its level
+bounds, so the playtest can spot a player stuck on geometry or fallen out of
+the world, a camera inside a wall or upside down, and moves that get
+nowhere. It is opt in: register a view provider, in the same autoload as
+above so the first connection offers it.
+
+```gdscript
+func _init() -> void:
+	Ravensight.set_playtest_view_provider(_playtest_view)
+
+func _playtest_view() -> Variant:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return null  # a menu or a loading screen: no 3D view right now
+	var player: CharacterBody3D = get_tree().get_first_node_in_group("player")
+	return {
+		"camera": {"position": cam.global_position, "forward": -cam.global_basis.z,
+			"up": cam.global_basis.y, "obstructed": false},
+		"player": {"name": player.name, "position": player.global_position,
+			"velocity": player.velocity, "grounded": player.is_on_floor(),
+			"against_wall": player.is_on_wall()},
+		"world": {"min": Vector3(-30, -1, -30), "max": Vector3(30, 12, 30)},
+		"game_paused": get_tree().paused,
+	}
+```
+
+- **The shape.** Units are metres and Y is up. Each vector is a `Vector3`
+  or an `Array` of three numbers. `forward` and `up` need not be unit
+  length. `player`, `world` and `camera.obstructed_by` (the name of what is
+  in the way, sent only when `obstructed` is `true`) may be left out.
+  `game_paused` is your own pause menu, never the playtest's pause.
+- **No view is never an error.** Return `null` when there is no 3D view.
+  Anything that is not a `Dictionary`, a number that is not finite or is
+  more than 1,000,000 in size, or a vector that is not three numbers counts
+  as no view for that read. Names lose control characters and are cut to 64
+  characters. Pass `Callable()` to remove the provider.
+- **Read only when asked, on this machine only.** The provider runs only
+  when the runner asks, and only the runner that launched the game reads
+  the view. It is not sent to Ravensight; only the findings the runner draws
+  from it join the playtest report.
+- **Runs through the playtest driver addon** read the 3D view through the
+  addon instead. This provider is for runs that use this pause hook.
+
 ## Running the tests
 
 The behaviour tests run headless with a fake transport and a fake clock, so

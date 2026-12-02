@@ -23,7 +23,7 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
-	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes"]:
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes", "test_view3d_limits", "test_view3d_encode", "test_view3d_requests", "test_view3d_hello", "test_view3d_failing_provider_rearms", "test_view3d_sdk_api", "test_view3d_live"]:
 		_current = t
 		Engine.time_scale = 1.0
 		await call(t)
@@ -199,10 +199,11 @@ func _wait_ms(ms: int) -> void:
 		await process_frame
 
 ## A runner listening on loopback and a control node connected to it.
-func _connect() -> Array:
+func _connect(view_provider: Callable = Callable()) -> Array:
 	var server := TCPServer.new()
 	server.listen(0, "127.0.0.1")
 	var node: Node = PC.new()
+	node.view_provider = view_provider
 	node.port = server.get_local_port()
 	node.nonce = NONCE
 	node.run_id = "run_live"
@@ -389,3 +390,185 @@ func test_wrong_handshake_answer_closes() -> void:
 	check(not m3[1].is_connected_to_runner() and Engine.time_scale == 1.0, "a runner without the nonce is refused live")
 	m3[1].queue_free()
 	m3[0].stop()
+
+# --- The 3D view (contract section 9, vectors view3d) -------------------------
+
+## A vectors view with "NaN", "Infinity" and "-Infinity" strings as numbers.
+func _numbers_in(value: Variant) -> Variant:
+	if value is String:
+		match value:
+			"NaN":
+				return NAN
+			"Infinity":
+				return INF
+			"-Infinity":
+				return -INF
+		return value
+	if value is Array:
+		var out: Array = []
+		for v in value:
+			out.append(_numbers_in(v))
+		return out
+	if value is Dictionary:
+		var out := {}
+		for k in value:
+			out[k] = _numbers_in(value[k])
+		return out
+	return value
+
+## Exact key sets, numbers within 0.001 (never NaN), null for null.
+func _deep_same(a: Variant, b: Variant) -> bool:
+	if b == null:
+		return a == null
+	if b is bool:
+		return a is bool and a == b
+	if b is float or b is int:
+		return (a is float or a is int) and is_finite(float(a)) and absf(float(a) - float(b)) <= 0.001 + 1e-9
+	if b is String:
+		return a is String and a == b
+	if b is Array:
+		if not (a is Array) or a.size() != b.size():
+			return false
+		for i in b.size():
+			if not _deep_same(a[i], b[i]):
+				return false
+		return true
+	if b is Dictionary:
+		if not (a is Dictionary) or a.size() != b.size():
+			return false
+		for k in b:
+			if not a.has(k) or not _deep_same(a[k], b[k]):
+				return false
+		return true
+	return false
+
+func test_view3d_limits() -> void:
+	var l: Dictionary = vectors["view3d"]["limits"]
+	check(int(l["max_bytes"]) == PC.View3d.MAX_BYTES, "max_bytes")
+	check(int(l["max_name_chars"]) == PC.View3d.MAX_NAME_CHARS, "max_name_chars")
+	check(float(l["max_abs"]) == PC.View3d.MAX_ABS, "max_abs")
+	check(float(l["min_direction_length"]) == PC.View3d.MIN_DIRECTION, "min_direction_length")
+	check(int(l["decimals"]) == PC.View3d.DECIMALS, "decimals")
+	check(PC.View3d.round3(-0.0004) == 0.0 and 1.0 / PC.View3d.round3(-0.0004) > 0.0, "never -0")
+	check(PC.View3d.round3(0.0005) == 0.001 and PC.View3d.round3(-0.0005) == -0.001, "half away from zero")
+
+func test_view3d_encode() -> void:
+	var rows := 0
+	for v in vectors["view3d"]["encode"]:
+		rows += 1
+		var got: Variant = PC.View3d.encode(_numbers_in(v.get("view")))
+		check(_deep_same(got, v["expect"]), "%s: %s" % [v["name"], JSON.stringify(got)])
+	check(rows == 21, "21 encode rows")
+	# Vector3 is accepted wherever a three number Array is.
+	var typed := {"camera": {"position": Vector3(0, 1.7, 4), "forward": Vector3(0, 0, -2), "up": Vector3.UP, "obstructed": false}, "game_paused": false}
+	check(_deep_same(PC.View3d.encode(typed), {"camera": {"position": [0, 1.7, 4], "forward": [0, 0, -1], "up": [0, 1, 0], "obstructed": false}, "game_paused": false}), "Vector3 vectors")
+	check(PC.View3d.encode({"camera": {"position": [0, "1", 0], "forward": [0, 0, -1], "up": [0, 1, 0]}}) == null, "a number given as a string is no view")
+	check(PC.View3d.encode("not a view") == null and PC.View3d.encode(null) == null, "not a Dictionary is no view")
+	check(PC.View3d.clean_name("\U01F600".repeat(70)).length() == 64, "names are cut to 64 code points")
+
+## The provider a vectors request row names. GDScript has no exceptions, so
+## "throws" is a provider that returns something that is not a view.
+func _row_provider(row: Dictionary) -> Callable:
+	match row["provider"]:
+		"view":
+			var view: Variant = _numbers_in(row["view"])
+			return func() -> Variant: return view
+		"no_view":
+			return func() -> Variant: return null
+		"throws":
+			return func() -> Variant: return "the provider failed"
+	return Callable()
+
+func test_view3d_requests() -> void:
+	var rows := 0
+	for v in vectors["view3d"]["requests"]:
+		rows += 1
+		var core: PC.Core = PC.Core.new()
+		core.view_provider = _row_provider(v)
+		if v["start"] == "paused":
+			core.handle({"jsonrpc": "2.0", "id": 99, "method": "pause"})
+		var answer: Variant = core.handle(v["request"])
+		var expect: Dictionary = v["expect"]
+		if expect.has("error"):
+			check(answer is Dictionary and answer.has("error") and not answer.has("result") and int(answer["error"]["code"]) == int(expect["error"]), v["name"] + " error code")
+			subset(core.state(), expect["after"], v["name"])
+			continue
+		check(answer is Dictionary and answer.has("result"), v["name"] + " result")
+		if not (answer is Dictionary and answer.has("result")):
+			continue
+		var result: Dictionary = answer["result"]
+		subset(result, expect["result"], v["name"])
+		if expect.get("no_view3d", false):
+			check(not result.has("view3d"), v["name"] + ": no view3d key")
+		else:
+			check(result.has("view3d") and _deep_same(result["view3d"], expect["view3d"]), "%s: %s" % [v["name"], JSON.stringify(result.get("view3d"))])
+		check(not JSON.stringify(answer).contains("nan") and not JSON.stringify(answer).contains("inf"), v["name"] + ": no NaN or infinity on the wire")
+	check(rows == 10, "10 request rows")
+	# An invalid Callable is no provider: the plain state.
+	var plain: PC.Core = PC.Core.new()
+	plain.view_provider = Callable()
+	var a: Dictionary = plain.handle({"jsonrpc": "2.0", "id": 1, "method": "state", "params": {"view3d": true}})
+	check(not a["result"].has("view3d"), "an invalid Callable answers the plain state")
+	check(PC.View3d.answer(Callable()) == null, "answer() of an invalid Callable is null")
+
+func test_view3d_hello() -> void:
+	var rows := 0
+	for c in vectors["view3d"]["hello"]:
+		if not c["engine_clock"]:
+			continue
+		rows += 1
+		var got: Dictionary = PC.hello_mode(true, c["handler"], false, c["view3d"])
+		check(got["capabilities"] == c["expect"]["capabilities"], "%s: %s" % [c["name"], got["capabilities"]])
+	check(rows == 3, "three engine clock rows")
+	check(PC.hello_mode(false, false, false, true)["capabilities"] == [], "a none hello never offers the view")
+
+func test_view3d_failing_provider_rearms() -> void:
+	var core: PC.Core = PC.Core.new()
+	core.view_provider = func() -> Variant: return 42
+	core.handle({"jsonrpc": "2.0", "id": 1, "method": "pause", "params": {"timeout_ms": 1000}})
+	core.frame(900.0, 0.0)
+	var a: Dictionary = core.handle({"jsonrpc": "2.0", "id": 2, "method": "state", "params": {"view3d": true}})
+	check(a["result"].has("view3d") and a["result"]["view3d"] == null, "a failing provider answers null")
+	core.frame(900.0, 0.0)
+	check(core.paused and core.take().is_empty(), "the state request re-armed the watchdog")
+	core.frame(200.0, 0.0)
+	check(not core.paused, "and the pause still ends")
+
+func test_view3d_sdk_api() -> void:
+	var good := {"RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:9/" + NONCE, "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x", "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"}
+	var sdk: Node = FakeSdk.new()
+	sdk.fake_env = good
+	var provider := func() -> Variant: return null
+	sdk.set_playtest_view_provider(provider)
+	root.add_child(sdk)
+	var node: Node = sdk.playtest_control_node()
+	check(node != null and node.view_provider == provider and node.core.view_provider == provider, "a provider set before _ready reaches the node and its core")
+	sdk.set_playtest_view_provider(Callable())
+	check(not node.view_provider.is_valid() and not node.core.view_provider.is_valid(), "an invalid Callable clears it")
+	sdk.queue_free()
+	await process_frame
+	Engine.time_scale = 1.0
+
+func test_view3d_live() -> void:
+	var view := {"camera": {"position": Vector3(0, 1.7, 4), "forward": Vector3(0, 0, -1), "up": Vector3(0, 1, 0), "obstructed": true, "obstructed_by": "Wall_03"}, "game_paused": false}
+	var made: Array = await _connect(func() -> Variant: return view)
+	var node: Node = made[1]
+	var peer: StreamPeerTCP = made[2]
+	check(peer != null, "the game connected to the runner")
+	if peer == null:
+		return
+	var buf := [PackedByteArray()]
+	var hello: Variant = await _read_line(peer, buf)
+	check(hello is Dictionary and hello["params"]["capabilities"] == ["pause", "resume", "time_scale", "advance", "state", "view3d"], "the hello offers view3d after state")
+	await _prove(peer, buf, hello)
+	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "state", "params": {"view3d": true}})
+	var a: Variant = await _read_line(peer, buf)
+	check(a is Dictionary and _deep_same(a["result"].get("view3d"), {"camera": {"position": [0, 1.7, 4], "forward": [0, 0, -1], "up": [0, 1, 0], "obstructed": true, "obstructed_by": "Wall_03"}, "game_paused": false}), "the view crosses the socket: %s" % [a])
+	_write(peer, {"jsonrpc": "2.0", "id": 2, "method": "state", "params": {"view3d": "yes"}})
+	var b: Variant = await _read_line(peer, buf)
+	check(b is Dictionary and int(b["error"]["code"]) == -32602, "a non boolean view3d is -32602 on the wire")
+	peer.disconnect_from_host()
+	await _wait_ms(200)
+	node.queue_free()
+	made[0].stop()
+	Engine.time_scale = 1.0
