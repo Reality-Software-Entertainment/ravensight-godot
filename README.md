@@ -775,6 +775,12 @@ func _playtest_view() -> Variant:
   from it join the playtest report.
 - **Runs through the playtest driver addon** read the 3D view through the
   addon instead. This provider is for runs that use this pause hook.
+- **Web exports** have no pause hook, and the same provider still works:
+  on a page the playtest runner marked as a playtest, the SDK publishes the
+  view on the page each frame, through `JavaScriptBridge`, for the runner
+  to read when it measures each move. A player's page is never marked, so
+  for players nothing is published. Nothing is published before a provider
+  is set, or with `playtest_control = false`.
 
 ## Running the tests
 

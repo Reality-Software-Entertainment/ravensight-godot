@@ -23,7 +23,7 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
-	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes", "test_view3d_limits", "test_view3d_encode", "test_view3d_requests", "test_view3d_hello", "test_view3d_failing_provider_rearms", "test_view3d_sdk_api", "test_view3d_live"]:
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes", "test_view3d_limits", "test_view3d_encode", "test_view3d_requests", "test_view3d_hello", "test_view3d_failing_provider_rearms", "test_view3d_sdk_api", "test_view3d_live", "test_web_view3d_publish", "test_web_view3d_sdk"]:
 		_current = t
 		Engine.time_scale = 1.0
 		await call(t)
@@ -572,3 +572,78 @@ func test_view3d_live() -> void:
 	node.queue_free()
 	made[0].stop()
 	Engine.time_scale = 1.0
+
+# --- The 3D view on a web page (contract section 10, vectors web) -------------
+
+## A provider for a web.publish row: the view, no view, or none (GDScript
+## cannot throw; a provider that fails returns null to its caller, the same
+## as no view).
+func _web_provider(row: Dictionary) -> Callable:
+	match row["provider"]:
+		"view":
+			var view: Variant = _numbers_in(row["view"])
+			return func() -> Variant: return view
+		"no_view", "throws":
+			return func() -> Variant: return null
+	return Callable()
+
+func test_web_view3d_publish() -> void:
+	var w: Dictionary = vectors["web"]
+	check(w["global"] == "__ravensightView3d" and w["marker"] == "__RAVENSIGHT_PLAYTEST__", "the page globals")
+	for row in w["publish"]:
+		var provider := _web_provider(row)
+		var published: bool = row.has("marker") and PC.web_is_marker(row["marker"]) and provider.is_valid()
+		check(published == row["expect"]["published"], row["name"] + ": published")
+		if not published:
+			continue
+		var text: String = PC.web_view_text(provider)
+		var answered: Variant = null if text.is_empty() else JSON.parse_string(text)
+		check(_deep_same(answered, row["expect"]["view3d"]), row["name"] + ": " + text)
+		check(text.to_utf8_buffer().size() <= 4096, row["name"] + ": capped")
+
+func test_web_view3d_sdk() -> void:
+	var view: Dictionary = _numbers_in(vectors["web"]["publish"][0]["view"])
+	# A player's page: never marked, nothing published even with a provider.
+	var player: Node = FakeSdk.new()
+	player.set_playtest_view_provider(func() -> Variant: return view)
+	root.add_child(player)
+	await process_frame
+	await process_frame
+	check(player.web_published.is_empty(), "a page that is not marked gets nothing")
+	player.queue_free()
+	# A marked page: nothing until a provider is set, then the view when it changes.
+	var sdk: Node = FakeSdk.new()
+	sdk.fake_web_marked = true
+	root.add_child(sdk)
+	await process_frame
+	await process_frame
+	check(sdk.web_published.is_empty(), "no provider, no global")
+	var y := [0.9]
+	sdk.set_playtest_view_provider(func() -> Variant:
+		var v: Dictionary = view.duplicate(true)
+		v["player"]["position"] = [0, y[0], 4]
+		return v)
+	await process_frame
+	await process_frame
+	check(sdk.web_published.size() == 1, "published once while it does not change: %d" % sdk.web_published.size())
+	var first: Variant = JSON.parse_string(sdk.web_published[0]) if sdk.web_published.size() > 0 else null
+	check(first is Dictionary and _deep_same(first["player"]["position"], [0, 0.9, 4]), "the encoded view")
+	y[0] = -42.12345
+	await process_frame
+	var last: Variant = JSON.parse_string(sdk.web_published[-1])
+	check(last is Dictionary and _deep_same(last["player"]["position"], [0, -42.123, 4]), "a new view each frame it changes")
+	sdk.set_playtest_view_provider(Callable())
+	await process_frame
+	check(sdk.web_published[-1] == "", "a cleared provider publishes no view")
+	# Switched off: nothing at all.
+	var off: Node = FakeSdk.new()
+	off.playtest_control = false
+	off.fake_web_marked = true
+	off.set_playtest_view_provider(func() -> Variant: return view)
+	root.add_child(off)
+	await process_frame
+	await process_frame
+	check(off.web_published.is_empty(), "playtest_control = false publishes nothing")
+	sdk.queue_free()
+	off.queue_free()
+	await process_frame

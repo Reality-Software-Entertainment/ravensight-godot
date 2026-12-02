@@ -556,6 +556,7 @@ func _ready() -> void:
 	_is_ready = true
 	# Before the key check: a keyless development build can still be paused.
 	_start_playtest_control()
+	_start_web_view3d()
 	if ingest_key.strip_edges().is_empty():
 		ingest_key = str(ProjectSettings.get_setting("ravensight/ingest_key", "")).strip_edges()
 	if ingest_key.strip_edges().is_empty():
@@ -3702,7 +3703,8 @@ func set_playtest_time_handler(handler: Callable, unscaled_time_stops: bool = fa
 		_playtest_control.handler = handler
 		_playtest_control.unscaled_time_stops = unscaled_time_stops
 
-## Offers the playtest runner this game's 3D view through the pause hook,
+## Offers the playtest runner this game's 3D view through the pause hook
+## (and, in a web export, on the page: see _start_web_view3d()),
 ## so a playtest can spot a player stuck on geometry or fallen out of the
 ## world, a camera inside a wall or upside down, and moves that get nowhere.
 ## provider() returns null when there is no 3D view right now, or a
@@ -3772,3 +3774,69 @@ func _start_playtest_control() -> void:
 	node.view_provider = _playtest_view_provider
 	_playtest_control = node
 	add_child(node)
+
+## --- Playtest 3D view on a web page (contract section 10) --------------------
+
+## A web export has no socket for the pause hook, so on a page the playtest
+## runner marked as a playtest (window.__RAVENSIGHT_PLAYTEST__ is an object)
+## the view from set_playtest_view_provider() is published on the page each
+## frame as window.__ravensightView3d, a function answering the encoded view
+## (the same checked, rounded and 4 KB capped view the pause hook answers) or
+## null. Nothing is published before a provider is set, a player's page is
+## never marked, and the view is never sent anywhere.
+const _WEB_MARKED_JS := "(function(){try{var m=window.__RAVENSIGHT_PLAYTEST__;return (m!==null&&typeof m==='object')?'yes':'no';}catch(e){return 'no';}})()"
+const _WEB_INSTALL_JS := "(function(){try{if(typeof window.__ravensightView3d==='function'&&typeof window.__ravensightView3d.publish==='function')return 'yes';var text=null;var read=function(){if(text===null)return null;try{return JSON.parse(text);}catch(e){return null;}};Object.defineProperty(read,'publish',{value:function(t){text=(typeof t==='string'&&t.length>0&&t.length<=4096)?t:null;}});Object.defineProperty(window,'__ravensightView3d',{value:read,configurable:true,writable:false,enumerable:false});return 'yes';}catch(e){return 'no';}})()"
+
+var _web_view_on: bool = false
+var _web_view_script: Script = null
+var _web_view_published: bool = false
+var _web_view_sent: String = ""
+var _web_view_page: Variant = null
+
+func _start_web_view3d() -> void:
+	if _web_view_on or not playtest_control:
+		return
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path) or not _web_page_marked():
+		return
+	_web_view_script = load(path)
+	if _web_view_script == null:
+		return
+	_web_view_on = true
+	get_tree().process_frame.connect(_publish_web_view3d)
+
+## Once a frame on a marked page: the provider's view, published when it
+## changed. A provider cleared after one was published answers null.
+func _publish_web_view3d() -> void:
+	if not _web_view_on:
+		return
+	if not _playtest_view_provider.is_valid() and not _web_view_published:
+		return
+	var text: String = str(_web_view_script.call("web_view_text", _playtest_view_provider))
+	if _web_view_published and text == _web_view_sent:
+		return
+	if _web_publish_view3d(text):
+		_web_view_published = true
+		_web_view_sent = text
+
+## Whether this page is a marked playtest. Replaced in tests.
+func _web_page_marked() -> bool:
+	if not _is_web() or not Engine.has_singleton("JavaScriptBridge"):
+		return false
+	# The answer is text: a boolean does not come back through the bridge in every build.
+	return str(Engine.get_singleton("JavaScriptBridge").eval(_WEB_MARKED_JS, true)) == "yes"
+
+## Puts the view text ("" for none) behind the page global. Replaced in tests.
+func _web_publish_view3d(text: String) -> bool:
+	if not Engine.has_singleton("JavaScriptBridge"):
+		return false
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if _web_view_page == null:
+		if str(bridge.eval(_WEB_INSTALL_JS, true)) != "yes":
+			return false
+		_web_view_page = bridge.get_interface("__ravensightView3d")
+		if _web_view_page == null:
+			return false
+	# A JavaScriptObject's own methods are called by name; call() would look on the Godot side.
+	_web_view_page.publish(text)
+	return true

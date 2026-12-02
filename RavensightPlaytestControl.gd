@@ -490,6 +490,19 @@ class Core:
 		_force_resume(initial_scale)
 
 
+## The 3D view on a web page (contract section 10, vectors web): the text
+## the page global answers, the encoded view as JSON, or "" for no view.
+static func web_view_text(provider: Callable) -> String:
+	var view: Variant = View3d.answer(provider)
+	return "" if view == null else JSON.stringify(view)
+
+## Whether a page's playtest marker marks it: a JavaScript object (as JSON,
+## a Dictionary or an Array). The page itself is asked the same in
+## Ravensight.gd; this is the rule the vectors check.
+static func web_is_marker(value: Variant) -> bool:
+	return value is Dictionary or value is Array
+
+
 ## The 3D view for a playtest (contract section 9, "What an SDK sends";
 ## vectors view3d.encode). A view is a Dictionary with the wire's keys:
 ## camera {position, forward, up, obstructed, obstructed_by}, player {name,
