@@ -100,6 +100,10 @@ signal event_tracked(event_name: String, data: Dictionary)
 ## queued, no game_started, until set_enabled(true). Never saved. For a
 ## player's own choice use set_tracking_enabled(), which is saved.
 @export var enabled: bool = true
+## Lets a Ravensight playtest pause this game between the playtester's
+## decisions (RavensightPlaytestControl.gd). It only ever starts when the
+## playtest runner launched the game; set false to switch it off anyway.
+@export var playtest_control: bool = true
 
 ## Maximum number of not-yet-sent events kept in memory while offline or
 ## between flushes. Oldest events are dropped first once this is exceeded
@@ -550,6 +554,8 @@ func _init() -> void:
 
 func _ready() -> void:
 	_is_ready = true
+	# Before the key check: a keyless development build can still be paused.
+	_start_playtest_control()
 	if ingest_key.strip_edges().is_empty():
 		ingest_key = str(ProjectSettings.get_setting("ravensight/ingest_key", "")).strip_edges()
 	if ingest_key.strip_edges().is_empty():
@@ -3675,3 +3681,69 @@ func _log_once(key: String, message: String, warning: bool) -> void:
 		push_warning(message)
 	else:
 		print(message)
+
+## --- Playtest pause hook ---------------------------------------------------------
+
+var _playtest_control: Node = null
+var _playtest_time_handler: Callable = Callable()
+var _playtest_unscaled_time_stops: bool = false
+
+## For a game with its own clock: the pause hook calls handler(scale) with
+## the scale to run at (0 means paused) instead of setting Engine.time_scale,
+## and the handler returns true when it applied it. Pass
+## unscaled_time_stops = true when nothing driven by real time moves while
+## paused. Call before the SDK's _ready() (from an earlier autoload's
+## _init) for it to apply to the first playtest connection.
+func set_playtest_time_handler(handler: Callable, unscaled_time_stops: bool = false) -> void:
+	_playtest_time_handler = handler
+	_playtest_unscaled_time_stops = unscaled_time_stops
+	if _playtest_control != null:
+		_playtest_control.handler = handler
+		_playtest_control.unscaled_time_stops = unscaled_time_stops
+
+## The node running the pause hook, or null when this run has none.
+func playtest_control_node() -> Node:
+	return _playtest_control
+
+## The three variables the playtest runner sets. Tests replace this.
+func _playtest_control_env() -> Dictionary:
+	var env := {}
+	for name in ["RAVENSIGHT_PLAYTEST_CONTROL", "RAVENSIGHT_PLAYTEST_TOKEN", "RAVENSIGHT_PLAYTEST_RUN_ID"]:
+		env[name] = OS.get_environment(name)
+	return env
+
+func _playtest_platform() -> String:
+	if _is_mobile() or _is_web():
+		return "mobile" if _is_mobile() else "web"
+	return "desktop"
+
+## The pause hook script beside the SDK's own file, wherever it was copied.
+func _playtest_control_script_path() -> String:
+	var script: Script = get_script()
+	while script != null and script.get_base_script() != null:
+		script = script.get_base_script()
+	if script == null or script.resource_path.is_empty():
+		return ""
+	return script.resource_path.get_base_dir().path_join("RavensightPlaytestControl.gd")
+
+func _start_playtest_control() -> void:
+	if _playtest_control != null:
+		return
+	var env := _playtest_control_env()
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return
+	var control_script: Script = load(path)
+	if control_script == null or not control_script.call("should_activate", env, _playtest_platform(), not playtest_control):
+		return
+	var parsed: Dictionary = control_script.call("parse_control_string", str(env["RAVENSIGHT_PLAYTEST_CONTROL"]))
+	var node: Node = control_script.new()
+	node.name = "RavensightPlaytestControl"
+	node.sdk_version = VERSION
+	node.run_id = str(env["RAVENSIGHT_PLAYTEST_RUN_ID"])
+	node.port = parsed["port"]
+	node.nonce = parsed["nonce"]
+	node.handler = _playtest_time_handler
+	node.unscaled_time_stops = _playtest_unscaled_time_stops
+	_playtest_control = node
+	add_child(node)

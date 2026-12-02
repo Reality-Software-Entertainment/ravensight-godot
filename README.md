@@ -25,7 +25,9 @@ a build anyone can download? Read "Public builds" below.
 
 ## Install
 
-1. Copy `Ravensight.gd` into your project (e.g. `res://addons/ravensight/`).
+1. Copy `Ravensight.gd` into your project (e.g. `res://addons/ravensight/`),
+   with `RavensightPlaytestControl.gd` beside it if you want playtests to
+   pause your game between decisions (see "Pausing for a playtest").
 2. Project > Project Settings > Autoload: add it, named `Ravensight`.
 3. Set your game's `ingest_key` (`gt_live_...`, from the Ravensight
    dashboard) before Ravensight's `_ready()` runs: edit the default at the
@@ -688,6 +690,41 @@ synthetic, so persona sessions never mix with real players.
 `set_tracking_enabled()` and `reset_device_id()` do nothing in such a run
 (they print one line), so a settings screen that re-applies a saved choice
 cannot stop a paid run. A token without a run id sends nothing at all.
+
+### Pausing for a playtest
+
+A native game keeps running while the playtester decides what to do next.
+With `RavensightPlaytestControl.gd` next to `Ravensight.gd`, the playtest
+runner can freeze your game's clock while the playtester thinks, let it run
+for a moment after each input, and slow it down.
+
+- **Only in a playtest.** It starts only when the runner launched the game
+  with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and
+  `RAVENSIGHT_PLAYTEST_RUN_ID` set, on Windows, macOS or Linux. A player's
+  build never has them, so it never opens a connection and never pauses.
+  Launch arguments do not turn it on. Set `playtest_control = false` to
+  switch it off anyway.
+- **This machine only.** The game connects to the runner on `127.0.0.1` and
+  proves a secret that changes on every launch. Nothing is sent to
+  Ravensight and nothing is charged.
+- **A pause always ends.** After 30 seconds without word from the runner the
+  game resumes by itself, and it resumes at once if the runner goes away.
+  The runner can never set a scale above 1.
+- **How it pauses.** `Engine.time_scale = 0`, and `Engine.time_scale = s`
+  for slow motion; your own scale comes back when the runner lets go.
+  Anything driven by real time (a UI tween set to ignore the time scale,
+  `Time.get_ticks_msec()`) keeps moving, and the report says so. A game with
+  its own clock can take over:
+
+```gdscript
+# In an autoload listed above Ravensight:
+func _init() -> void:
+	Ravensight.set_playtest_time_handler(_set_clock, true)  # true: nothing driven by real time moves while paused
+
+func _set_clock(scale: float) -> bool:
+	MyClock.speed = scale  # 0 means paused
+	return true
+```
 
 ## Running the tests
 

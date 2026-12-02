@@ -16,7 +16,7 @@ run_checks() {
   godot=${GODOT:-}
   [ -n "$godot" ] || godot=$(command -v godot 2>/dev/null) || godot=/Applications/Godot.app/Contents/MacOS/Godot
   [ -x "$godot" ] || { echo "pre-push: a Godot 4.5 binary is needed; set GODOT to its path." >&2; return 1; }
-  with_limit sh -c "bash check-gdscript.sh \"$godot\" Ravensight.gd tests/fake_ravensight.gd tests/run.gd && bash tests/run.sh \"$godot\""
+  with_limit sh -c "bash check-gdscript.sh \"$godot\" Ravensight.gd RavensightPlaytestControl.gd tests/fake_ravensight.gd tests/fake_control_sdk.gd tests/run.gd tests/playtest_control.gd && bash tests/run.sh \"$godot\""
 }
 
 # Node 24 is the version CI uses; prefer it when the default node differs.

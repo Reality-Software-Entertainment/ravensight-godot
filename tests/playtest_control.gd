@@ -1,0 +1,272 @@
+# Pause hook tests, run headless from the repository root:
+#
+#   godot --headless --script tests/playtest_control.gd
+#
+# The engine neutral core against the shared vectors
+# (tests/pause-hook-vectors.json, a copy of the platform's), the activation
+# rules through Ravensight.gd, and a live loopback session in which this
+# script plays the runner against the real node and Engine.time_scale.
+extends SceneTree
+
+const PC := preload("res://RavensightPlaytestControl.gd")
+const FakeSdk := preload("res://tests/fake_control_sdk.gd")
+const NONCE := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+var _failures: Array = []
+var _checks: int = 0
+var _current: String = ""
+var vectors: Dictionary = {}
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+func _run() -> void:
+	await process_frame
+	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_runner_garbage_closes_and_resumes", "test_wrong_handshake_answer_closes"]:
+		_current = t
+		Engine.time_scale = 1.0
+		await call(t)
+	Engine.time_scale = 1.0
+	if _failures.is_empty():
+		print("PASS: %d checks" % _checks)
+		quit(0)
+	else:
+		for f in _failures:
+			print("FAIL: " + f)
+		print("%d checks failed" % _failures.size())
+		quit(1)
+
+func check(ok: bool, what: String) -> void:
+	_checks += 1
+	if not ok:
+		_failures.append("%s: %s" % [_current, what])
+
+func same(a: Variant, b: Variant) -> bool:
+	if (a is float or a is int) and (b is float or b is int):
+		return absf(float(a) - float(b)) < 0.001
+	return a == b
+
+func subset(actual: Dictionary, expected: Dictionary, label: String) -> void:
+	for k in expected:
+		check(actual.has(k) and same(actual[k], expected[k]), "%s: %s is %s, want %s" % [label, k, actual.get(k), expected[k]])
+
+func test_control_strings() -> void:
+	for v in vectors["control_strings"]:
+		var parsed: Dictionary = PC.parse_control_string(v["value"])
+		if v["valid"]:
+			check(parsed.get("port") == int(v["port"]) and parsed.get("nonce") == v["nonce"], "valid " + v["value"])
+		else:
+			check(parsed.is_empty(), "invalid " + JSON.stringify(v["value"]))
+
+func test_activation() -> void:
+	for v in vectors["activation"]:
+		check(PC.should_activate(v["env"], v["platform"], v["switched_off"]) == v["active"], v["name"])
+
+func test_requests() -> void:
+	for v in vectors["requests"]:
+		var core: PC.Core = PC.Core.new()
+		if v["start"] == "paused":
+			core.handle({"jsonrpc": "2.0", "id": 1, "method": "pause"})
+		var answer: Variant = core.handle(v["request"])
+		var expect: Dictionary = v["expect"]
+		if expect.has("error"):
+			check(answer is Dictionary and answer.has("error") and int(answer["error"]["code"]) == int(expect["error"]), v["name"] + " error code")
+			subset(core.state(), expect["after"], v["name"])
+		else:
+			check(answer is Dictionary and answer.has("result"), v["name"] + " result")
+			if answer is Dictionary and answer.has("result"):
+				subset(answer["result"], expect["result"], v["name"])
+
+func test_sessions() -> void:
+	for session in vectors["sessions"]:
+		var core: PC.Core = PC.Core.new()
+		var held: Array = []
+		for step in session["steps"]:
+			var label: String = session["name"] + ": " + JSON.stringify(step)
+			if step.has("frame"):
+				core.frame(float(step["frame"]["real_ms"]), float(step["frame"].get("scaled_ms", -1.0)))
+				held.append_array(core.take())
+			elif step.has("request"):
+				var answer: Variant = core.handle(step["request"])
+				if step["expect"] is String:
+					check(answer == null, label)
+				else:
+					check(answer is Dictionary and answer.has("result"), label)
+					if answer is Dictionary and answer.has("result"):
+						subset(answer["result"], step["expect"]["result"], label)
+			elif step.has("expect_state"):
+				subset(core.state(), step["expect_state"], label)
+			elif step.has("expect_no_answer"):
+				check(held.is_empty(), label)
+			elif step.has("expect_answer"):
+				var found: Variant = null
+				for m in held:
+					if m.has("id") and same(m["id"], step["expect_answer"]["id"]):
+						found = m
+				check(found != null, label)
+				if found != null:
+					subset(found["result"], step["expect_answer"]["result"], label)
+					held.erase(found)
+			elif step.has("expect_notification"):
+				var note: Variant = null
+				for m in held:
+					if m.get("method") == step["expect_notification"]["method"]:
+						note = m
+				check(note != null, label)
+				if note != null:
+					subset(note["params"], step["expect_notification"]["params"], label)
+					held.erase(note)
+			elif step.has("disconnect"):
+				core.disconnect_runner()
+			elif step.has("expect_engine_scale"):
+				check(same(core.engine_scale(), step["expect_engine_scale"]), label)
+			else:
+				check(false, "unknown step " + label)
+
+func test_refused_handler() -> void:
+	var core: PC.Core = PC.Core.new(1.0, func(_s: float) -> bool: return false)
+	var answer: Dictionary = core.handle({"jsonrpc": "2.0", "id": 1, "method": "pause"})
+	check(int(answer["error"]["code"]) == -32000, "a refusing handler answers -32000")
+	check(core.paused == false, "and nothing changed")
+
+func _sdk(env: Dictionary, platform: String = "desktop", switched_on: bool = true) -> Node:
+	var sdk: Node = FakeSdk.new()
+	sdk.fake_env = env
+	sdk.fake_platform = platform
+	sdk.playtest_control = switched_on
+	root.add_child(sdk)
+	return sdk
+
+func test_sdk_starts_only_with_variables() -> void:
+	var good := {"RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:9/" + NONCE, "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x", "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"}
+	var sdk := _sdk(good)
+	var node: Node = sdk.playtest_control_node()
+	check(node != null and node.port == 9 and node.nonce == NONCE and node.run_id == "run_1", "starts with all three variables")
+	sdk.queue_free()
+	for c in [[{}, "desktop", true, "no variables (a player's build)"], [good, "web", true, "web"], [good, "mobile", true, "mobile"], [good, "desktop", false, "switched off"]]:
+		var other := _sdk(c[0], c[1], c[2])
+		check(other.playtest_control_node() == null, "inert: " + c[3])
+		other.queue_free()
+	await process_frame
+	check(Engine.time_scale == 1.0, "nothing touched the clock")
+
+## Reads one line from the runner side, waiting at most `ms` real time.
+func _read_line(peer: StreamPeerTCP, buf: Array, ms: int = 3000) -> Variant:
+	var until := Time.get_ticks_msec() + ms
+	while Time.get_ticks_msec() < until:
+		peer.poll()
+		var n := peer.get_available_bytes()
+		if n > 0:
+			buf[0] = (buf[0] as PackedByteArray) + (peer.get_data(n)[1] as PackedByteArray)
+		var b: PackedByteArray = buf[0]
+		var end := b.find(10)
+		if end != -1:
+			buf[0] = b.slice(end + 1)
+			return JSON.parse_string(b.slice(0, end).get_string_from_utf8())
+		await process_frame
+	return null
+
+func _write(peer: StreamPeerTCP, message: Variant) -> void:
+	peer.put_data((JSON.stringify(message) + "\n").to_utf8_buffer())
+
+func _wait_ms(ms: int) -> void:
+	var until := Time.get_ticks_msec() + ms
+	while Time.get_ticks_msec() < until:
+		await process_frame
+
+## A runner listening on loopback and a control node connected to it.
+func _connect() -> Array:
+	var server := TCPServer.new()
+	server.listen(0, "127.0.0.1")
+	var node: Node = PC.new()
+	node.port = server.get_local_port()
+	node.nonce = NONCE
+	node.run_id = "run_live"
+	node.sdk_version = "test"
+	root.add_child(node)
+	var until := Time.get_ticks_msec() + 3000
+	while not server.is_connection_available() and Time.get_ticks_msec() < until:
+		await process_frame
+	var peer: StreamPeerTCP = server.take_connection() if server.is_connection_available() else null
+	return [server, node, peer]
+
+func test_live_session() -> void:
+	var made: Array = await _connect()
+	var node: Node = made[1]
+	var peer: StreamPeerTCP = made[2]
+	check(peer != null, "the game connected to the runner")
+	if peer == null:
+		return
+	var buf := [PackedByteArray()]
+	var hello: Variant = await _read_line(peer, buf)
+	check(hello is Dictionary and hello["method"] == "hello" and int(hello["id"]) == 0, "hello first")
+	var p: Dictionary = hello["params"]
+	check(p["nonce"] == NONCE and p["run_id"] == "run_live" and int(p["protocol"]) == 1 and p["sdk"] == "godot", "hello carries the nonce, run id and protocol")
+	check(p["pause_mode"] == "engine" and p["unscaled_time"] == "keeps_running" and "advance" in p["capabilities"], "hello says engine defaults")
+	_write(peer, {"jsonrpc": "2.0", "id": 0, "result": {"ok": true, "protocol": 1}})
+	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "pause"})
+	var a1: Variant = await _read_line(peer, buf)
+	check(a1 is Dictionary and int(a1["id"]) == 1 and a1["result"]["paused"] == true, "pause answered")
+	check(Engine.time_scale == 0.0, "pause sets Engine.time_scale to 0")
+	var frozen: float = a1["result"]["clock_ms"]
+	await _wait_ms(150)
+	_write(peer, {"jsonrpc": "2.0", "id": 2, "method": "state"})
+	var a2: Variant = await _read_line(peer, buf)
+	check(same(a2["result"]["clock_ms"], frozen), "the game clock stood still for 150 ms")
+	_write(peer, {"jsonrpc": "2.0", "id": 3, "method": "advance", "params": {"ms": 100}})
+	var a3: Variant = await _read_line(peer, buf)
+	check(a3 is Dictionary and int(a3["id"]) == 3 and a3["result"]["paused"] == true and float(a3["result"]["advanced_ms"]) >= 100.0 and not a3["result"].has("cut_short"), "advance ran 100 ms of game time, then paused: %s" % [a3])
+	check(Engine.time_scale == 0.0, "paused again after advance")
+	_write(peer, {"jsonrpc": "2.0", "id": 4, "method": "time_scale", "params": {"scale": 0.5}})
+	_write(peer, {"jsonrpc": "2.0", "id": 5, "method": "resume"})
+	var a4: Variant = await _read_line(peer, buf)
+	var a5: Variant = await _read_line(peer, buf)
+	check(int(a4["id"]) == 4 and int(a5["id"]) == 5 and a5["result"]["paused"] == false, "answers in order")
+	check(is_equal_approx(Engine.time_scale, 0.5), "resume runs at the slow motion scale")
+	_write(peer, {"jsonrpc": "2.0", "id": 6, "method": "time_scale", "params": {"scale": 2}})
+	var a6: Variant = await _read_line(peer, buf)
+	check(int(a6["error"]["code"]) == -32602 and is_equal_approx(Engine.time_scale, 0.5), "a scale above 1 is refused")
+	_write(peer, {"jsonrpc": "2.0", "id": 7, "method": "pause", "params": {"timeout_ms": 1000}})
+	await _read_line(peer, buf)
+	var note: Variant = await _read_line(peer, buf, 3000)
+	check(note is Dictionary and note.get("method") == "auto_resumed", "a forgotten pause resumes by itself")
+	check(is_equal_approx(Engine.time_scale, 0.5), "at the running scale")
+	_write(peer, {"jsonrpc": "2.0", "id": 8, "method": "pause"})
+	await _read_line(peer, buf)
+	check(Engine.time_scale == 0.0, "paused before the runner goes away")
+	peer.disconnect_from_host()
+	await _wait_ms(200)
+	check(Engine.time_scale == 1.0, "losing the runner gives the game its own clock back")
+	check(not node.is_connected_to_runner(), "and the channel is closed for good")
+	node.queue_free()
+	made[0].stop()
+
+func test_runner_garbage_closes_and_resumes() -> void:
+	var made: Array = await _connect()
+	var node: Node = made[1]
+	var peer: StreamPeerTCP = made[2]
+	var buf := [PackedByteArray()]
+	await _read_line(peer, buf)
+	_write(peer, {"jsonrpc": "2.0", "id": 0, "result": {"ok": true}})
+	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "pause"})
+	await _read_line(peer, buf)
+	check(Engine.time_scale == 0.0, "paused")
+	peer.put_data("{not json\n".to_utf8_buffer())
+	await _wait_ms(200)
+	check(Engine.time_scale == 1.0 and not node.is_connected_to_runner(), "garbage from the runner closes the channel and resumes")
+	node.queue_free()
+	made[0].stop()
+
+func test_wrong_handshake_answer_closes() -> void:
+	for answer in ["{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"ok\":false}}\n", "[1,2]\n", "ÿþ\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pause\"}\n"]:
+		var made: Array = await _connect()
+		var node: Node = made[1]
+		var peer: StreamPeerTCP = made[2]
+		var buf := [PackedByteArray()]
+		await _read_line(peer, buf)
+		peer.put_data(answer.to_utf8_buffer())
+		await _wait_ms(150)
+		check(not node.is_connected_to_runner() and Engine.time_scale == 1.0, "a wrong first answer closes without pausing: " + answer.strip_edges())
+		node.queue_free()
+		made[0].stop()
