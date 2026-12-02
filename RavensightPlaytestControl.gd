@@ -6,8 +6,10 @@
 ## and RAVENSIGHT_PLAYTEST_RUN_ID set, on a desktop platform. A player's build
 ## never has those variables, so it never opens a socket and never pauses.
 ##
-## The game connects to the runner on 127.0.0.1 only and proves the per launch
-## secret. The runner can then pause (Engine.time_scale = 0), slow down
+## The game connects to the runner on 127.0.0.1 only. Each side proves it
+## holds the per launch secret by answering the other's random challenge with
+## an HMAC; the secret itself is never sent, and the game obeys nothing until
+## the runner has proved it. The runner can then pause (Engine.time_scale = 0), slow down
 ## (0 < scale <= 1), run an exact stretch of game time, and resume. A pause
 ## always ends: after its timeout without word from the runner, the game
 ## resumes by itself, and it resumes at once if the runner goes away.
@@ -39,6 +41,7 @@ var _attempts: int = 0
 var _next_attempt_ms: int = 0
 var _hello_sent: bool = false
 var _authed: bool = false
+var _game_challenge: String = ""
 var _dead: bool = false
 var _buffer: PackedByteArray = PackedByteArray()
 var _queue: Array = []
@@ -58,6 +61,58 @@ static func parse_control_string(value: String) -> Dictionary:
 	if p < 1 or p > 65535:
 		return {}
 	return {"port": p, "nonce": m.get_string(2)}
+
+## True for exactly 64 lower case hex characters (a nonce, challenge or proof).
+static func is_hex64(value: Variant) -> bool:
+	if not (value is String) or value.length() != 64:
+		return false
+	for i in 64:
+		var c: int = value.unicode_at(i)
+		if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+			return false
+	return true
+
+## proof(label, challenge): HMAC-SHA256 keyed with the nonce's 32 bytes over
+## "label|challenge", as lower case hex.
+static func proof(key_hex: String, label: String, challenge: String) -> String:
+	var ctx := HMACContext.new()
+	ctx.start(HashingContext.HASH_SHA256, key_hex.hex_decode())
+	ctx.update((label + "|" + challenge).to_utf8_buffer())
+	return ctx.finish().hex_encode()
+
+## Constant time comparison of two well formed hex strings.
+static func same_hex(a: Variant, b: Variant) -> bool:
+	if not is_hex64(a) or not is_hex64(b):
+		return false
+	var left: PackedByteArray = (a as String).to_ascii_buffer()
+	var right: PackedByteArray = (b as String).to_ascii_buffer()
+	if left.size() != right.size():
+		return false
+	var diff := 0
+	for i in left.size():
+		diff |= left[i] ^ right[i]
+	return diff == 0
+
+## 32 bytes from the engine's cryptographic generator, as hex.
+static func new_challenge() -> String:
+	return Crypto.new().generate_random_bytes(32).hex_encode()
+
+## Step 3 of the handshake: the game's check of the runner's answer to its
+## hello. Returns the game_proof to send, or "" to close and resume.
+static func verify_runner_answer(message: Variant, key_hex: String, game_challenge: String) -> String:
+	if not (message is Dictionary) or message.get("jsonrpc") != "2.0":
+		return ""
+	if Core.int_or_null(message.get("id")) != 0 or message.has("method"):
+		return ""
+	var result: Variant = message.get("result")
+	if not (result is Dictionary) or Core.int_or_null(result.get("protocol")) != PROTOCOL:
+		return ""
+	if not same_hex(result.get("runner_proof"), proof(key_hex, "runner", game_challenge)):
+		return ""
+	var runner_challenge: Variant = result.get("runner_challenge")
+	if not is_hex64(runner_challenge) or runner_challenge == game_challenge:
+		return ""
+	return proof(key_hex, "game", runner_challenge)
 
 ## Whether the channel may start: all three variables, a valid control
 ## string, a desktop platform, and the game has not switched it off.
@@ -132,6 +187,8 @@ func _pump() -> bool:
 		return true
 	if not _hello_sent:
 		_hello_sent = true
+		# A fresh challenge per connection; the nonce itself is never sent.
+		_game_challenge = new_challenge()
 		_send(_hello())
 	var available := _peer.get_available_bytes()
 	if available > 0:
@@ -158,12 +215,14 @@ func _pump() -> bool:
 			return false
 		var message: Dictionary = json.data
 		if not _authed:
-			var result: Variant = message.get("result")
-			if Core.int_or_null(message.get("id")) == 0 and result is Dictionary and result.get("ok") == true:
-				_authed = true
-				continue
-			_close()
-			return false
+			# Step 3: the runner must prove the nonce before anything is obeyed.
+			var game_proof := verify_runner_answer(message, nonce, _game_challenge)
+			if game_proof.is_empty():
+				_close()
+				return false
+			_send({"jsonrpc": "2.0", "method": "hello_proof", "params": {"game_proof": game_proof}})
+			_authed = true
+			continue
 		_queue.append(message)
 	return true
 
@@ -180,7 +239,7 @@ func _hello() -> Dictionary:
 	var info := Engine.get_version_info()
 	return {"jsonrpc": "2.0", "id": 0, "method": "hello", "params": {
 		"protocol": PROTOCOL,
-		"nonce": nonce,
+		"game_challenge": _game_challenge,
 		"run_id": run_id,
 		"sdk": "godot",
 		"sdk_version": sdk_version,

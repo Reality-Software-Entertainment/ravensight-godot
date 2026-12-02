@@ -23,7 +23,7 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
-	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_runner_garbage_closes_and_resumes", "test_wrong_handshake_answer_closes"]:
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes"]:
 		_current = t
 		Engine.time_scale = 1.0
 		await call(t)
@@ -191,6 +191,14 @@ func _connect() -> Array:
 	var peer: StreamPeerTCP = server.take_connection() if server.is_connection_available() else null
 	return [server, node, peer]
 
+## Plays the runner's side of the handshake (steps 2 and 4).
+func _prove(peer: StreamPeerTCP, buf: Array, hello: Variant) -> void:
+	var gc: String = hello["params"]["game_challenge"]
+	var rc := PC.new_challenge()
+	_write(peer, {"jsonrpc": "2.0", "id": 0, "result": {"protocol": 1, "runner_proof": PC.proof(NONCE, "runner", gc), "runner_challenge": rc}})
+	var step3: Variant = await _read_line(peer, buf)
+	check(step3 is Dictionary and step3.get("method") == "hello_proof" and PC.same_hex(step3["params"]["game_proof"], PC.proof(NONCE, "game", rc)), "the game proves the nonce for the runner's challenge")
+
 func test_live_session() -> void:
 	var made: Array = await _connect()
 	var node: Node = made[1]
@@ -202,9 +210,11 @@ func test_live_session() -> void:
 	var hello: Variant = await _read_line(peer, buf)
 	check(hello is Dictionary and hello["method"] == "hello" and int(hello["id"]) == 0, "hello first")
 	var p: Dictionary = hello["params"]
-	check(p["nonce"] == NONCE and p["run_id"] == "run_live" and int(p["protocol"]) == 1 and p["sdk"] == "godot", "hello carries the nonce, run id and protocol")
+	check(not p.has("nonce") and not JSON.stringify(hello).contains(NONCE), "the hello never carries the nonce")
+	check(PC.is_hex64(p["game_challenge"]) and p["run_id"] == "run_live" and int(p["protocol"]) == 1 and p["sdk"] == "godot", "hello carries a challenge, the run id and the protocol")
 	check(p["pause_mode"] == "engine" and p["unscaled_time"] == "keeps_running" and "advance" in p["capabilities"], "hello says engine defaults")
-	_write(peer, {"jsonrpc": "2.0", "id": 0, "result": {"ok": true, "protocol": 1}})
+	await _prove(peer, buf, hello)
+	check(node.is_connected_to_runner(), "authenticated after both proofs")
 	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "pause"})
 	var a1: Variant = await _read_line(peer, buf)
 	check(a1 is Dictionary and int(a1["id"]) == 1 and a1["result"]["paused"] == true, "pause answered")
@@ -247,8 +257,8 @@ func test_runner_garbage_closes_and_resumes() -> void:
 	var node: Node = made[1]
 	var peer: StreamPeerTCP = made[2]
 	var buf := [PackedByteArray()]
-	await _read_line(peer, buf)
-	_write(peer, {"jsonrpc": "2.0", "id": 0, "result": {"ok": true}})
+	var h: Variant = await _read_line(peer, buf)
+	await _prove(peer, buf, h)
 	_write(peer, {"jsonrpc": "2.0", "id": 1, "method": "pause"})
 	await _read_line(peer, buf)
 	check(Engine.time_scale == 0.0, "paused")
@@ -258,15 +268,54 @@ func test_runner_garbage_closes_and_resumes() -> void:
 	node.queue_free()
 	made[0].stop()
 
+func test_handshake_vectors() -> void:
+	for v in vectors["handshake"]["proofs"]:
+		check(PC.proof(v["nonce"], v["label"], v["challenge"]) == v["proof"], "proof %s %s" % [v["label"], v["challenge"]])
+	var g: Dictionary = vectors["handshake"]["game"]
+	check(PC.verify_runner_answer(g["accept"]["answer"], g["nonce"], g["game_challenge"]) == g["accept"]["game_proof"], "the valid answer is accepted with the right game proof")
+	for v in g["rejects"]:
+		check(PC.verify_runner_answer(JSON.parse_string(v["line"]), g["nonce"], g["game_challenge"]) == "", "refused: " + v["name"])
+	check(not PC.same_hex("é".repeat(64), "a".repeat(64)) and not PC.same_hex("A".repeat(64), "A".repeat(64)), "same_hex checks the shape first")
+	check(PC.new_challenge() != PC.new_challenge() and PC.is_hex64(PC.new_challenge()), "challenges are fresh 64 hex")
+
+## Every refused step 2 answer from the vectors, sent live: the game closes,
+## never pauses, and obeys nothing that follows.
 func test_wrong_handshake_answer_closes() -> void:
-	for answer in ["{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"ok\":false}}\n", "[1,2]\n", "ÿþ\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pause\"}\n"]:
+	var answers: Array = []
+	for v in vectors["handshake"]["game"]["rejects"]:
+		answers.append(v["line"] + "\n")
+	answers.append_array(["ÿþ\n", "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"ok\":true,\"protocol\":1}}\n"])
+	for answer in answers:
 		var made: Array = await _connect()
 		var node: Node = made[1]
 		var peer: StreamPeerTCP = made[2]
 		var buf := [PackedByteArray()]
-		await _read_line(peer, buf)
-		peer.put_data(answer.to_utf8_buffer())
+		var hello: Variant = await _read_line(peer, buf)
+		# A replay of the game's own challenge back as the runner's.
+		var line: String = answer
+		peer.put_data(line.to_utf8_buffer())
+		peer.put_data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pause\"}\n".to_utf8_buffer())
 		await _wait_ms(150)
-		check(not node.is_connected_to_runner() and Engine.time_scale == 1.0, "a wrong first answer closes without pausing: " + answer.strip_edges())
+		check(not node.is_connected_to_runner() and Engine.time_scale == 1.0, "a refused answer closes without pausing: " + line.strip_edges().left(80))
 		node.queue_free()
 		made[0].stop()
+	# Live: a proof bound to the game's challenge, but the runner reuses that challenge as its own.
+	var m2: Array = await _connect()
+	var b2 := [PackedByteArray()]
+	var h2: Variant = await _read_line(m2[2], b2)
+	var gc: String = h2["params"]["game_challenge"]
+	_write(m2[2], {"jsonrpc": "2.0", "id": 0, "result": {"protocol": 1, "runner_proof": PC.proof(NONCE, "runner", gc), "runner_challenge": gc}})
+	_write(m2[2], {"jsonrpc": "2.0", "id": 1, "method": "pause"})
+	await _wait_ms(150)
+	check(not m2[1].is_connected_to_runner() and Engine.time_scale == 1.0, "a replayed challenge is refused live")
+	m2[1].queue_free()
+	m2[0].stop()
+	# Live: a runner with the wrong nonce.
+	var m3: Array = await _connect()
+	var b3 := [PackedByteArray()]
+	var h3: Variant = await _read_line(m3[2], b3)
+	_write(m3[2], {"jsonrpc": "2.0", "id": 0, "result": {"protocol": 1, "runner_proof": PC.proof("f".repeat(64), "runner", h3["params"]["game_challenge"]), "runner_challenge": PC.new_challenge()}})
+	await _wait_ms(150)
+	check(not m3[1].is_connected_to_runner() and Engine.time_scale == 1.0, "a runner without the nonce is refused live")
+	m3[1].queue_free()
+	m3[0].stop()

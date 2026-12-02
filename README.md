@@ -704,9 +704,11 @@ for a moment after each input, and slow it down.
   build never has them, so it never opens a connection and never pauses.
   Launch arguments do not turn it on. Set `playtest_control = false` to
   switch it off anyway.
-- **This machine only.** The game connects to the runner on `127.0.0.1` and
-  proves a secret that changes on every launch. Nothing is sent to
-  Ravensight and nothing is charged.
+- **This machine only.** The game connects to the runner on `127.0.0.1`.
+  Each side proves it holds a secret that changes on every launch by
+  answering the other's random challenge, and the secret itself is never
+  sent; the game obeys nothing until the runner has proved it. Nothing is
+  sent to Ravensight and nothing is charged.
 - **A pause always ends.** After 30 seconds without word from the runner the
   game resumes by itself, and it resumes at once if the runner goes away.
   The runner can never set a scale above 1.
