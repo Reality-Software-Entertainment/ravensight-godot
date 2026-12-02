@@ -3130,12 +3130,22 @@ func _read_page_campaign_link() -> void:
 		return
 	_campaign_link = _campaign_link_from_search(_page_search())
 
-## The page's location.search in a web build, through JavaScriptBridge, or ""
-## when the bridge is missing or answers anything but text. Replaced in tests.
+## The page's location.search in a web build, or "" when the bridge is
+## missing or answers anything but text. Read as a property of the page's
+## location object, never by evaluating text: a page whose content policy has
+## no 'unsafe-eval' (the hosted playtest runner's among them) answers it too.
+## Replaced in tests.
 func _page_search() -> String:
 	if not Engine.has_singleton("JavaScriptBridge"):
 		return ""
-	var search = Engine.get_singleton("JavaScriptBridge").eval("window.location.search", true)
+	return _location_search(Engine.get_singleton("JavaScriptBridge").get_interface("location"))
+
+## The `search` of a location object, read as a property, or "" when there is
+## no object or its answer is not text.
+func _location_search(location) -> String:
+	if not (location is Object) or not is_instance_valid(location):
+		return ""
+	var search = location.get("search")
 	return search if search is String else ""
 
 ## The first `rs_link` of a query string, read the way a browser's

@@ -199,6 +199,7 @@ func _run() -> void:
 		"test_campaign_link_playtest_never_attached",
 		"test_campaign_link_from_search_vectors",
 		"test_campaign_link_web_reads_page_once",
+		"test_campaign_link_page_search_without_eval",
 		"test_campaign_link_native_never_reads_page",
 		"test_positions_off_by_default",
 		"test_positions_on_from_session_answer",
@@ -3597,6 +3598,29 @@ func test_campaign_link_from_search_vectors() -> void:
 	# a broken escape stays as it is.
 	eq(sdk._form_decode("a+b%4a%4A%4"), "a bJJ%4", "form decoding")
 	eq(sdk._form_decode("%E2%9C%93%zz%"), "✓%zz%", "UTF-8 escapes and broken escapes")
+
+class FakeLocation:
+	extends RefCounted
+	var search: Variant = ""
+
+func test_campaign_link_page_search_without_eval() -> void:
+	# The page's search is read as a property of its location object, so a
+	# page whose content policy forbids eval still gives the campaign link.
+	var plain: Node = load("res://Ravensight.gd").new()
+	var location := FakeLocation.new()
+	location.search = "?rs_link=" + LINK_ID
+	eq(plain._location_search(location), "?rs_link=" + LINK_ID, "the location's search as text")
+	eq(plain._campaign_link_from_search(plain._location_search(location)), LINK_ID, "and the link read from it")
+	location.search = 42
+	eq(plain._location_search(location), "", "an answer that is not text is nothing")
+	eq(plain._location_search(null), "", "no location object is nothing")
+	eq(plain._page_search(), "", "no bridge outside a web build is nothing")
+	plain.free()
+	# No SDK file evaluates JavaScript from text.
+	for name in ["Ravensight.gd", "RavensightPlaytestControl.gd", "RavensightReports.gd", "RavensightReportOverlay.gd"]:
+		var source := FileAccess.get_file_as_string("res://" + name)
+		check(not source.is_empty(), name + " was read")
+		check(not source.contains(".eval("), name + " calls no JavaScriptBridge eval")
 
 func test_campaign_link_web_reads_page_once() -> void:
 	var sdk := make({"web": true, "fake_search": "?lang=en&rs_link=%s&utm_source=x" % LINK_ID.to_upper()})
