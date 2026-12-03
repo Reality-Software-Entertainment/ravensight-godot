@@ -25,7 +25,9 @@ a build anyone can download? Read "Public builds" below.
 
 ## Install
 
-1. Copy `Ravensight.gd` into your project (e.g. `res://addons/ravensight/`).
+1. Copy `Ravensight.gd` into your project (e.g. `res://addons/ravensight/`),
+   with `RavensightPlaytestControl.gd` beside it if you want playtests to
+   pause your game between decisions (see "Pausing for a playtest").
 2. Project > Project Settings > Autoload: add it, named `Ravensight`.
 3. Set your game's `ingest_key` (`gt_live_...`, from the Ravensight
    dashboard) before Ravensight's `_ready()` runs: edit the default at the
@@ -688,6 +690,102 @@ synthetic, so persona sessions never mix with real players.
 `set_tracking_enabled()` and `reset_device_id()` do nothing in such a run
 (they print one line), so a settings screen that re-applies a saved choice
 cannot stop a paid run. A token without a run id sends nothing at all.
+
+### Pausing for a playtest
+
+A native game keeps running while the playtester decides what to do next.
+With `RavensightPlaytestControl.gd` next to `Ravensight.gd`, the playtest
+runner can freeze your game's clock while the playtester thinks, let it run
+for a moment after each input, and slow it down.
+
+- **Only in a playtest.** It starts only when the runner launched the game
+  with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and
+  `RAVENSIGHT_PLAYTEST_RUN_ID` set, on Windows, macOS or Linux, or on a
+  test device: an Android emulator (where the runner sends the three as
+  extras of the launch intent, read through the `AndroidRuntime` singleton
+  of Godot 4.4 or later) or the iOS Simulator. A real phone or tablet never
+  starts it. A player's build never has them, so it never opens a
+  connection and never pauses. Launch arguments do not turn it on. Set
+  `playtest_control = false` to switch it off anyway. On Android the game
+  needs the INTERNET permission for the connection, as it does to send
+  analytics.
+- **This machine only.** The game connects to the runner on `127.0.0.1`.
+  Each side proves it holds a secret that changes on every launch by
+  answering the other's random challenge, and the secret itself is never
+  sent; the game obeys nothing until the runner has proved it. Nothing is
+  sent to Ravensight and nothing is charged.
+- **A pause always ends.** After 30 seconds without word from the runner the
+  game resumes by itself, and it resumes at once if the runner goes away.
+  Your handler (below) is asked once for the running scale; if it returns
+  `false`, the SDK still leaves the paused state and tells the runner, so
+  only your own code can keep your game still. The runner can never set a
+  scale above 1.
+- **How it pauses.** `Engine.time_scale = 0`, and `Engine.time_scale = s`
+  for slow motion; your own scale comes back when the runner lets go.
+  Anything driven by real time (a UI tween set to ignore the time scale,
+  `Time.get_ticks_msec()`) keeps moving, and the report says so. A game with
+  its own clock can take over:
+
+```gdscript
+# In an autoload listed above Ravensight:
+func _init() -> void:
+	Ravensight.set_playtest_time_handler(_set_clock, true)  # true: nothing driven by real time moves while paused
+
+func _set_clock(scale: float) -> bool:
+	MyClock.speed = scale  # 0 means paused
+	return true
+```
+
+### 3D view for the playtest
+
+A 3D game can also let the runner read its camera, its player and its level
+bounds, so the playtest can spot a player stuck on geometry or fallen out of
+the world, a camera inside a wall or upside down, and moves that get
+nowhere. It is opt in: register a view provider, in the same autoload as
+above so the first connection offers it.
+
+```gdscript
+func _init() -> void:
+	Ravensight.set_playtest_view_provider(_playtest_view)
+
+func _playtest_view() -> Variant:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return null  # a menu or a loading screen: no 3D view right now
+	var player: CharacterBody3D = get_tree().get_first_node_in_group("player")
+	return {
+		"camera": {"position": cam.global_position, "forward": -cam.global_basis.z,
+			"up": cam.global_basis.y, "obstructed": false},
+		"player": {"name": player.name, "position": player.global_position,
+			"velocity": player.velocity, "grounded": player.is_on_floor(),
+			"against_wall": player.is_on_wall()},
+		"world": {"min": Vector3(-30, -1, -30), "max": Vector3(30, 12, 30)},
+		"game_paused": get_tree().paused,
+	}
+```
+
+- **The shape.** Units are metres and Y is up. Each vector is a `Vector3`
+  or an `Array` of three numbers. `forward` and `up` need not be unit
+  length. `player`, `world` and `camera.obstructed_by` (the name of what is
+  in the way, sent only when `obstructed` is `true`) may be left out.
+  `game_paused` is your own pause menu, never the playtest's pause.
+- **No view is never an error.** Return `null` when there is no 3D view.
+  Anything that is not a `Dictionary`, a number that is not finite or is
+  more than 1,000,000 in size, or a vector that is not three numbers counts
+  as no view for that read. Names lose control characters and are cut to 64
+  characters. Pass `Callable()` to remove the provider.
+- **Read only when asked, on this machine only.** The provider runs only
+  when the runner asks, and only the runner that launched the game reads
+  the view. It is not sent to Ravensight; only the findings the runner draws
+  from it join the playtest report.
+- **Runs through the playtest driver addon** read the 3D view through the
+  addon instead. This provider is for runs that use this pause hook.
+- **Web exports** have no pause hook, and the same provider still works:
+  on a page the playtest runner marked as a playtest, the SDK publishes the
+  view on the page each frame, through `JavaScriptBridge`, for the runner
+  to read when it measures each move. A player's page is never marked, so
+  for players nothing is published. Nothing is published before a provider
+  is set, or with `playtest_control = false`.
 
 ## Running the tests
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0] - 2026-12-03
+
+### Added
+
+- Playtest pause hook on test devices (contract section 12): on an Android emulator or the iOS Simulator the hook starts as on desktop, so a native mobile playtest on the developer's machine pauses the game between decisions and reads its 3D view. A build is a test device only from what the device reports: an Android emulator's model name (`sdk_gphone...` and the other emulator image names) or the Simulator's `SIMULATOR_UDID`; a real phone or tablet is `mobile` and never starts it. On Android the three variables come from the launch intent's string extras (an Android app has no launch environment), read once at startup through the `AndroidRuntime` singleton, and only after the platform check. Checked against `tests/pause-hook-test-device-vectors.json` and on a real emulator and Simulator with Godot 4.5.1 exports.
+- 3D view for the playtest in web exports: on a page the playtest runner marked (`window.__RAVENSIGHT_PLAYTEST__` is an object), the view from `set_playtest_view_provider()` is published each frame through `JavaScriptBridge` as `window.__ravensightView3d`, a function answering the same encoded, 4 KB capped view the pause hook answers, or `null`. A player's page is never marked and gets nothing; nothing is published before a provider is set or with `playtest_control = false`; the view is never sent anywhere. Checked against the `web` section of the shared vectors.
+- 3D view for the playtest, opt in: `set_playtest_view_provider(callable)` returns a `Dictionary` (camera, optional player and level bounds, in metres with Y up, vectors as `Vector3` or three number arrays) or `null`. The pause hook then offers `view3d` in its hello and answers `state` with `{"view3d": true}`, so only the local playtest runner can find a stuck player, a fall out of the world or a camera in a wall. Nothing is sent to Ravensight. Runs through the playtest driver addon keep reading the view through the addon.
+- Playtest pause hook (`RavensightPlaytestControl.gd`, optional, beside `Ravensight.gd`). When the Ravensight playtest runner launches the game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` on a desktop platform, the SDK connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it) and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` (run this much game time, then pause) and `state`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in every player's build, on web and mobile, and with `playtest_control = false`. `set_playtest_time_handler()` lets a game with its own clock take over from `Engine.time_scale`. Sends nothing to Ravensight. Tests run the shared vectors and a live loopback session.
+- A pause that times out, or a runner that goes away, now always ends the pause, even when the game's time handler refuses the running scale. The `auto_resumed` notice says `handler_refused`, and the next pause asks the handler again. The hello's `pause_mode`, `unscaled_time` and `capabilities` come from one function checked against the shared vectors.
+
+### Fixed
+
+- A web build reads its campaign link (`rs_link`) from the page's `location` object as a property, no longer through `JavaScriptBridge.eval`. A page whose content policy forbids eval (the hosted playtest runner's among them) answered nothing, so the link was lost there. No SDK file evaluates JavaScript from text now; a test checks it.
+
 ## [0.8.0] - 2026-11-29
 
 Needs a Ravensight server that answers `positionSampling` on the settings

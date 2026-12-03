@@ -18,3 +18,12 @@ if [ "$status" -ne 0 ] || ! echo "$output" | grep -q "^PASS: " || echo "$output"
   echo "tests/run.gd failed (exit $status)"
   exit 1
 fi
+
+# The pause hook tests (tests/playtest_control.gd), same three conditions.
+output=$("$GODOT" --headless --script tests/playtest_control.gd 2>&1)
+status=$?
+echo "$output" | grep -E "^(PASS|FAIL)|checks failed|SCRIPT ERROR|Parse Error" || true
+if [ "$status" -ne 0 ] || ! echo "$output" | grep -q "^PASS: " || echo "$output" | grep -q "SCRIPT ERROR"; then
+  echo "tests/playtest_control.gd failed (exit $status)"
+  exit 1
+fi
