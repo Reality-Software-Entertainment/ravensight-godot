@@ -3,8 +3,10 @@
 ##
 ## Ravensight.gd starts it on its own, and only when the playtest runner
 ## launched the game with RAVENSIGHT_PLAYTEST_CONTROL, RAVENSIGHT_PLAYTEST_TOKEN
-## and RAVENSIGHT_PLAYTEST_RUN_ID set, on a desktop platform. A player's build
-## never has those variables, so it never opens a socket and never pauses.
+## and RAVENSIGHT_PLAYTEST_RUN_ID set, on a desktop platform or a test device
+## (an Android emulator, where they come as the launch intent's extras, or the
+## iOS Simulator). A player's build never has those variables, so it never
+## opens a socket and never pauses; a real phone never starts it at all.
 ##
 ## The game connects to the runner on 127.0.0.1 only. Each side proves it
 ## holds the per launch secret by answering the other's random challenge with
@@ -132,10 +134,31 @@ static func hello_mode(engine_clock: bool, hooked: bool, stops: bool, view: bool
 		return {"pause_mode": "engine", "unscaled_time": "keeps_running", "capabilities": caps}
 	return {"pause_mode": "none", "unscaled_time": "unknown", "capabilities": []}
 
+## The model names Android emulator system images report (contract section 12).
+const ANDROID_EMULATOR_MODELS := ["sdk_gphone", "sdk_phone", "gphone", "google_sdk", "emulator", "Android SDK built for"]
+
+## Which platform a build is on: "desktop", "web", "mobile" (a real phone or
+## tablet) or "test_device" (an Android emulator or the iOS Simulator), from
+## what the device itself reports (contract section 12). `os_name` is
+## "android", "ios", "web" or anything else for a desktop.
+static func platform_of(os_name: String, model: String, simulator_udid: String) -> String:
+	if os_name == "android":
+		for prefix in ANDROID_EMULATOR_MODELS:
+			if model.begins_with(prefix):
+				return "test_device"
+		return "mobile"
+	if os_name == "ios":
+		return "mobile" if simulator_udid.strip_edges().is_empty() else "test_device"
+	if os_name == "web":
+		return "web"
+	return "desktop"
+
 ## Whether the channel may start: all three variables, a valid control
-## string, a desktop platform, and the game has not switched it off.
+## string, a desktop platform or a test device (an emulator or simulator on
+## the developer's machine, never a phone), and the game has not switched it
+## off.
 static func should_activate(env: Dictionary, platform: String, switched_off: bool) -> bool:
-	if switched_off or platform != "desktop":
+	if switched_off or not (platform == "desktop" or platform == "test_device"):
 		return false
 	if str(env.get("RAVENSIGHT_PLAYTEST_TOKEN", "")).is_empty() or str(env.get("RAVENSIGHT_PLAYTEST_RUN_ID", "")).is_empty():
 		return false

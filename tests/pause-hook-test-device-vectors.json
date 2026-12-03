@@ -1,0 +1,188 @@
+{
+  "version": 1,
+  "about": "Test devices for the playtest pause hook (PAUSE_HOOK_CONTRACT.md section 12): which platform a build is on, and whether the channel starts there. Read only by the SDKs that list test devices in section 12 and by the runner. The main vectors file is unchanged.",
+  "platform": [
+    {
+      "name": "Android emulator, current image",
+      "os": "android",
+      "model": "sdk_gphone64_arm64",
+      "simulator_udid": "",
+      "platform": "test_device"
+    },
+    {
+      "name": "Android emulator, x86 image",
+      "os": "android",
+      "model": "sdk_gphone_x86_64",
+      "simulator_udid": "",
+      "platform": "test_device"
+    },
+    {
+      "name": "Android emulator, older image",
+      "os": "android",
+      "model": "Android SDK built for x86",
+      "simulator_udid": "",
+      "platform": "test_device"
+    },
+    {
+      "name": "Android emulator, Google image",
+      "os": "android",
+      "model": "google_sdk",
+      "simulator_udid": "",
+      "platform": "test_device"
+    },
+    {
+      "name": "Android phone",
+      "os": "android",
+      "model": "Pixel 8",
+      "simulator_udid": "",
+      "platform": "mobile"
+    },
+    {
+      "name": "Android phone whose name only contains sdk",
+      "os": "android",
+      "model": "Phone sdk_gphone",
+      "simulator_udid": "",
+      "platform": "mobile"
+    },
+    {
+      "name": "Android with no model name",
+      "os": "android",
+      "model": "",
+      "simulator_udid": "",
+      "platform": "mobile"
+    },
+    {
+      "name": "Android ignores a simulator variable",
+      "os": "android",
+      "model": "Pixel 8",
+      "simulator_udid": "C3A91054-5650-44A0-9C2F-DA11C063B7D3",
+      "platform": "mobile"
+    },
+    {
+      "name": "iOS Simulator",
+      "os": "ios",
+      "model": "arm64",
+      "simulator_udid": "C3A91054-5650-44A0-9C2F-DA11C063B7D3",
+      "platform": "test_device"
+    },
+    {
+      "name": "iPhone",
+      "os": "ios",
+      "model": "iPhone16,2",
+      "simulator_udid": "",
+      "platform": "mobile"
+    },
+    {
+      "name": "iOS ignores an emulator model name",
+      "os": "ios",
+      "model": "sdk_gphone64_arm64",
+      "simulator_udid": "",
+      "platform": "mobile"
+    },
+    {
+      "name": "desktop",
+      "os": "desktop",
+      "model": "",
+      "simulator_udid": "",
+      "platform": "desktop"
+    },
+    {
+      "name": "web",
+      "os": "web",
+      "model": "",
+      "simulator_udid": "C3A91054-5650-44A0-9C2F-DA11C063B7D3",
+      "platform": "web"
+    }
+  ],
+  "activation": [
+    {
+      "name": "all set on a test device",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "test_device",
+      "switched_off": false,
+      "active": true
+    },
+    {
+      "name": "all set on desktop",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "desktop",
+      "switched_off": false,
+      "active": true
+    },
+    {
+      "name": "test device switched off by the game",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "test_device",
+      "switched_off": true,
+      "active": false
+    },
+    {
+      "name": "test device without a token",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "test_device",
+      "switched_off": false,
+      "active": false
+    },
+    {
+      "name": "test device with an emulator host address",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://10.0.2.2:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "test_device",
+      "switched_off": false,
+      "active": false
+    },
+    {
+      "name": "a real phone",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "mobile",
+      "switched_off": false,
+      "active": false
+    },
+    {
+      "name": "web",
+      "env": {
+        "RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x",
+        "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"
+      },
+      "platform": "web",
+      "switched_off": false,
+      "active": false
+    }
+  ],
+  "android_extras": [
+    "RAVENSIGHT_PLAYTEST_CONTROL",
+    "RAVENSIGHT_PLAYTEST_TOKEN",
+    "RAVENSIGHT_PLAYTEST_RUN_ID"
+  ],
+  "android_model_prefixes": [
+    "sdk_gphone",
+    "sdk_phone",
+    "gphone",
+    "google_sdk",
+    "emulator",
+    "Android SDK built for"
+  ]
+}

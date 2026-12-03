@@ -700,10 +700,15 @@ for a moment after each input, and slow it down.
 
 - **Only in a playtest.** It starts only when the runner launched the game
   with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and
-  `RAVENSIGHT_PLAYTEST_RUN_ID` set, on Windows, macOS or Linux. A player's
-  build never has them, so it never opens a connection and never pauses.
-  Launch arguments do not turn it on. Set `playtest_control = false` to
-  switch it off anyway.
+  `RAVENSIGHT_PLAYTEST_RUN_ID` set, on Windows, macOS or Linux, or on a
+  test device: an Android emulator (where the runner sends the three as
+  extras of the launch intent, read through the `AndroidRuntime` singleton
+  of Godot 4.4 or later) or the iOS Simulator. A real phone or tablet never
+  starts it. A player's build never has them, so it never opens a
+  connection and never pauses. Launch arguments do not turn it on. Set
+  `playtest_control = false` to switch it off anyway. On Android the game
+  needs the INTERNET permission for the connection, as it does to send
+  analytics.
 - **This machine only.** The game connects to the runner on `127.0.0.1`.
   Each side proves it holds a secret that changes on every launch by
   answering the other's random challenge, and the secret itself is never

@@ -3742,16 +3742,52 @@ func playtest_control_node() -> Node:
 	return _playtest_control
 
 ## The three variables the playtest runner sets. Tests replace this.
+const _PLAYTEST_CONTROL_NAMES := ["RAVENSIGHT_PLAYTEST_CONTROL", "RAVENSIGHT_PLAYTEST_TOKEN", "RAVENSIGHT_PLAYTEST_RUN_ID"]
+
+## The runner's three variables: the environment, or on an Android emulator
+## the launch intent's string extras of the same names, since an Android app
+## has no launch environment (pause hook contract section 12).
 func _playtest_control_env() -> Dictionary:
 	var env := {}
-	for name in ["RAVENSIGHT_PLAYTEST_CONTROL", "RAVENSIGHT_PLAYTEST_TOKEN", "RAVENSIGHT_PLAYTEST_RUN_ID"]:
-		env[name] = OS.get_environment(name)
+	var extras := _android_launch_extras() if OS.has_feature("android") else {}
+	for name in _PLAYTEST_CONTROL_NAMES:
+		env[name] = str(extras.get(name, "")) if OS.has_feature("android") else OS.get_environment(name)
 	return env
 
+## The launch intent's string extras for the three names, read once at
+## startup through the AndroidRuntime singleton (Godot 4.4 or later). Empty
+## when there are none, or on an engine without the singleton.
+func _android_launch_extras() -> Dictionary:
+	var out := {}
+	if not Engine.has_singleton("AndroidRuntime"):
+		return out
+	var runtime: Object = Engine.get_singleton("AndroidRuntime")
+	var activity: Variant = runtime.call("getActivity")
+	if not (activity is Object) or activity == null:
+		return out
+	var intent: Variant = (activity as Object).call("getIntent")
+	if not (intent is Object) or intent == null:
+		return out
+	for name in _PLAYTEST_CONTROL_NAMES:
+		var value: Variant = (intent as Object).call("getStringExtra", name)
+		if value is String and not (value as String).is_empty():
+			out[name] = value
+	return out
+
+## "desktop", "web", "mobile" or "test_device" (an Android emulator or the
+## iOS Simulator, pause hook contract section 12).
 func _playtest_platform() -> String:
-	if _is_mobile() or _is_web():
-		return "mobile" if _is_mobile() else "web"
-	return "desktop"
+	if _is_web():
+		return "web"
+	if not _is_mobile():
+		return "desktop"
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return "mobile"
+	var control_script: Script = load(path)
+	if control_script == null:
+		return "mobile"
+	return str(control_script.call("platform_of", "android" if OS.has_feature("android") else "ios", OS.get_model_name(), OS.get_environment("SIMULATOR_UDID")))
 
 ## The pause hook script beside the SDK's own file, wherever it was copied.
 func _playtest_control_script_path() -> String:
@@ -3765,12 +3801,19 @@ func _playtest_control_script_path() -> String:
 func _start_playtest_control() -> void:
 	if _playtest_control != null:
 		return
-	var env := _playtest_control_env()
 	var path := _playtest_control_script_path()
 	if path.is_empty() or not ResourceLoader.exists(path):
 		return
 	var control_script: Script = load(path)
-	if control_script == null or not control_script.call("should_activate", env, _playtest_platform(), not playtest_control):
+	if control_script == null:
+		return
+	# The platform first: a phone, a web page or a switched off game never
+	# reads the variables (or, on Android, the launch intent) at all.
+	var platform := _playtest_platform()
+	if not playtest_control or not (platform == "desktop" or platform == "test_device"):
+		return
+	var env := _playtest_control_env()
+	if not control_script.call("should_activate", env, platform, not playtest_control):
 		return
 	var parsed: Dictionary = control_script.call("parse_control_string", str(env["RAVENSIGHT_PLAYTEST_CONTROL"]))
 	var node: Node = control_script.new()

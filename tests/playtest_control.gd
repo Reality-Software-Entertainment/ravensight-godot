@@ -23,7 +23,7 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	vectors = JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-vectors.json"))
-	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes", "test_view3d_limits", "test_view3d_encode", "test_view3d_requests", "test_view3d_hello", "test_view3d_failing_provider_rearms", "test_view3d_sdk_api", "test_view3d_live", "test_web_view3d_publish", "test_web_view3d_sdk"]:
+	for t in ["test_control_strings", "test_activation", "test_requests", "test_sessions", "test_hello_modes", "test_refused_handler", "test_sdk_starts_only_with_variables", "test_live_session", "test_live_refusing_handler", "test_runner_garbage_closes_and_resumes", "test_handshake_vectors", "test_wrong_handshake_answer_closes", "test_view3d_limits", "test_view3d_encode", "test_view3d_requests", "test_view3d_hello", "test_view3d_failing_provider_rearms", "test_view3d_sdk_api", "test_view3d_live", "test_web_view3d_publish", "test_web_view3d_sdk", "test_test_device_platform", "test_test_device_activation", "test_sdk_starts_on_a_test_device"]:
 		_current = t
 		Engine.time_scale = 1.0
 		await call(t)
@@ -647,3 +647,30 @@ func test_web_view3d_sdk() -> void:
 	sdk.queue_free()
 	off.queue_free()
 	await process_frame
+
+## Test devices (contract section 12, tests/pause-hook-test-device-vectors.json).
+func _test_device_vectors() -> Dictionary:
+	return JSON.parse_string(FileAccess.get_file_as_string("res://tests/pause-hook-test-device-vectors.json"))
+
+func test_test_device_platform() -> void:
+	var v: Dictionary = _test_device_vectors()
+	check(PC.ANDROID_EMULATOR_MODELS == v["android_model_prefixes"], "the emulator model prefixes are the vectors'")
+	for c in v["platform"]:
+		check(PC.platform_of(c["os"], c["model"], c["simulator_udid"]) == c["platform"], c["name"])
+
+func test_test_device_activation() -> void:
+	for c in _test_device_vectors()["activation"]:
+		check(PC.should_activate(c["env"], c["platform"], c["switched_off"]) == c["active"], c["name"])
+
+func test_sdk_starts_on_a_test_device() -> void:
+	var good := {"RAVENSIGHT_PLAYTEST_CONTROL": "tcp://127.0.0.1:9/" + NONCE, "RAVENSIGHT_PLAYTEST_TOKEN": "pt_x", "RAVENSIGHT_PLAYTEST_RUN_ID": "run_1"}
+	var sdk := _sdk(good, "test_device")
+	var node: Node = sdk.playtest_control_node()
+	check(node != null and node.port == 9 and node.run_id == "run_1", "starts on an emulator or simulator with all three variables")
+	sdk.queue_free()
+	for c in [[{}, "test_device", true, "a test device with no variables"], [good, "test_device", false, "a test device, switched off"], [good, "mobile", true, "a real phone"]]:
+		var other := _sdk(c[0], c[1], c[2])
+		check(other.playtest_control_node() == null, "inert: " + c[3])
+		other.queue_free()
+	await process_frame
+	check(Engine.time_scale == 1.0, "nothing touched the clock")
