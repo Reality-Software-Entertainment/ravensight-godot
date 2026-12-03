@@ -100,6 +100,10 @@ signal event_tracked(event_name: String, data: Dictionary)
 ## queued, no game_started, until set_enabled(true). Never saved. For a
 ## player's own choice use set_tracking_enabled(), which is saved.
 @export var enabled: bool = true
+## Lets a Ravensight playtest pause this game between the playtester's
+## decisions (RavensightPlaytestControl.gd). It only ever starts when the
+## playtest runner launched the game; set false to switch it off anyway.
+@export var playtest_control: bool = true
 
 ## Maximum number of not-yet-sent events kept in memory while offline or
 ## between flushes. Oldest events are dropped first once this is exceeded
@@ -550,6 +554,9 @@ func _init() -> void:
 
 func _ready() -> void:
 	_is_ready = true
+	# Before the key check: a keyless development build can still be paused.
+	_start_playtest_control()
+	_start_web_view3d()
 	if ingest_key.strip_edges().is_empty():
 		ingest_key = str(ProjectSettings.get_setting("ravensight/ingest_key", "")).strip_edges()
 	if ingest_key.strip_edges().is_empty():
@@ -3123,12 +3130,22 @@ func _read_page_campaign_link() -> void:
 		return
 	_campaign_link = _campaign_link_from_search(_page_search())
 
-## The page's location.search in a web build, through JavaScriptBridge, or ""
-## when the bridge is missing or answers anything but text. Replaced in tests.
+## The page's location.search in a web build, or "" when the bridge is
+## missing or answers anything but text. Read as a property of the page's
+## location object, never by evaluating text: a page whose content policy has
+## no 'unsafe-eval' (the hosted playtest runner's among them) answers it too.
+## Replaced in tests.
 func _page_search() -> String:
 	if not Engine.has_singleton("JavaScriptBridge"):
 		return ""
-	var search = Engine.get_singleton("JavaScriptBridge").eval("window.location.search", true)
+	return _location_search(Engine.get_singleton("JavaScriptBridge").get_interface("location"))
+
+## The `search` of a location object, read as a property, or "" when there is
+## no object or its answer is not text.
+func _location_search(location) -> String:
+	if not (location is Object) or not is_instance_valid(location):
+		return ""
+	var search = location.get("search")
 	return search if search is String else ""
 
 ## The first `rs_link` of a query string, read the way a browser's
@@ -3675,3 +3692,216 @@ func _log_once(key: String, message: String, warning: bool) -> void:
 		push_warning(message)
 	else:
 		print(message)
+
+## --- Playtest pause hook ---------------------------------------------------------
+
+var _playtest_control: Node = null
+var _playtest_time_handler: Callable = Callable()
+var _playtest_unscaled_time_stops: bool = false
+var _playtest_view_provider: Callable = Callable()
+
+## For a game with its own clock: the pause hook calls handler(scale) with
+## the scale to run at (0 means paused) instead of setting Engine.time_scale,
+## and the handler returns true when it applied it. Pass
+## unscaled_time_stops = true when nothing driven by real time moves while
+## paused. Call before the SDK's _ready() (from an earlier autoload's
+## _init) for it to apply to the first playtest connection.
+func set_playtest_time_handler(handler: Callable, unscaled_time_stops: bool = false) -> void:
+	_playtest_time_handler = handler
+	_playtest_unscaled_time_stops = unscaled_time_stops
+	if _playtest_control != null:
+		_playtest_control.handler = handler
+		_playtest_control.unscaled_time_stops = unscaled_time_stops
+
+## Offers the playtest runner this game's 3D view through the pause hook
+## (and, in a web export, on the page: see _start_web_view3d()),
+## so a playtest can spot a player stuck on geometry or fallen out of the
+## world, a camera inside a wall or upside down, and moves that get nowhere.
+## provider() returns null when there is no 3D view right now, or a
+## Dictionary in metres with Y up:
+##   {"camera": {"position": v, "forward": v, "up": v, "obstructed": bool,
+##     "obstructed_by": "name"},
+##    "player": {"name": "Player", "position": v, "velocity": v,
+##     "grounded": bool, "against_wall": bool},
+##    "world": {"min": v, "max": v}, "game_paused": bool}
+## where each v is a Vector3 or an Array of three numbers; "player",
+## "world" and "obstructed_by" may be left out. Anything else it returns
+## counts as no view. It runs only when the runner asks, and only the runner
+## that launched the game on this machine reads it; nothing is sent to
+## Ravensight. Register it before the SDK's _ready() so the first hello
+## offers it. An invalid Callable (Callable()) removes it. For runs through
+## the playtest driver addon the addon reads the view itself; this provider
+## is for runs through the pause hook.
+func set_playtest_view_provider(provider: Callable) -> void:
+	_playtest_view_provider = provider
+	if _playtest_control != null:
+		_playtest_control.set_view_provider(provider)
+
+## The node running the pause hook, or null when this run has none.
+func playtest_control_node() -> Node:
+	return _playtest_control
+
+## The three variables the playtest runner sets. Tests replace this.
+const _PLAYTEST_CONTROL_NAMES := ["RAVENSIGHT_PLAYTEST_CONTROL", "RAVENSIGHT_PLAYTEST_TOKEN", "RAVENSIGHT_PLAYTEST_RUN_ID"]
+
+## The runner's three variables: the environment, or on an Android emulator
+## the launch intent's string extras of the same names, since an Android app
+## has no launch environment (pause hook contract section 12).
+func _playtest_control_env() -> Dictionary:
+	var env := {}
+	var extras := _android_launch_extras() if OS.has_feature("android") else {}
+	for name in _PLAYTEST_CONTROL_NAMES:
+		env[name] = str(extras.get(name, "")) if OS.has_feature("android") else OS.get_environment(name)
+	return env
+
+## The launch intent's string extras for the three names, read once at
+## startup through the AndroidRuntime singleton (Godot 4.4 or later). Empty
+## when there are none, or on an engine without the singleton.
+func _android_launch_extras() -> Dictionary:
+	var out := {}
+	if not Engine.has_singleton("AndroidRuntime"):
+		return out
+	var runtime: Object = Engine.get_singleton("AndroidRuntime")
+	var activity: Variant = runtime.call("getActivity")
+	if not (activity is Object) or activity == null:
+		return out
+	var intent: Variant = (activity as Object).call("getIntent")
+	if not (intent is Object) or intent == null:
+		return out
+	for name in _PLAYTEST_CONTROL_NAMES:
+		var value: Variant = (intent as Object).call("getStringExtra", name)
+		if value is String and not (value as String).is_empty():
+			out[name] = value
+	return out
+
+## "desktop", "web", "mobile" or "test_device" (an Android emulator or the
+## iOS Simulator, pause hook contract section 12).
+func _playtest_platform() -> String:
+	if _is_web():
+		return "web"
+	if not _is_mobile():
+		return "desktop"
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return "mobile"
+	var control_script: Script = load(path)
+	if control_script == null:
+		return "mobile"
+	return str(control_script.call("platform_of", "android" if OS.has_feature("android") else "ios", OS.get_model_name(), OS.get_environment("SIMULATOR_UDID")))
+
+## The pause hook script beside the SDK's own file, wherever it was copied.
+func _playtest_control_script_path() -> String:
+	var script: Script = get_script()
+	while script != null and script.get_base_script() != null:
+		script = script.get_base_script()
+	if script == null or script.resource_path.is_empty():
+		return ""
+	return script.resource_path.get_base_dir().path_join("RavensightPlaytestControl.gd")
+
+func _start_playtest_control() -> void:
+	if _playtest_control != null:
+		return
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return
+	var control_script: Script = load(path)
+	if control_script == null:
+		return
+	# The platform first: a phone, a web page or a switched off game never
+	# reads the variables (or, on Android, the launch intent) at all.
+	var platform := _playtest_platform()
+	if not playtest_control or not (platform == "desktop" or platform == "test_device"):
+		return
+	var env := _playtest_control_env()
+	if not control_script.call("should_activate", env, platform, not playtest_control):
+		return
+	var parsed: Dictionary = control_script.call("parse_control_string", str(env["RAVENSIGHT_PLAYTEST_CONTROL"]))
+	var node: Node = control_script.new()
+	node.name = "RavensightPlaytestControl"
+	node.sdk_version = VERSION
+	node.run_id = str(env["RAVENSIGHT_PLAYTEST_RUN_ID"])
+	node.port = parsed["port"]
+	node.nonce = parsed["nonce"]
+	node.handler = _playtest_time_handler
+	node.unscaled_time_stops = _playtest_unscaled_time_stops
+	node.view_provider = _playtest_view_provider
+	_playtest_control = node
+	add_child(node)
+
+## --- Playtest 3D view on a web page (contract section 10) --------------------
+
+## A web export has no socket for the pause hook, so on a page the playtest
+## runner marked as a playtest (window.__RAVENSIGHT_PLAYTEST__ is an object)
+## the view from set_playtest_view_provider() is published on the page as
+## window.__ravensightView3d: a function answering the encoded view (the same
+## checked, rounded and 4 KB capped view the pause hook answers) or null,
+## replaced each frame the view changes. Nothing is published before a
+## provider is set, a player's page is never marked, and the view is never
+## sent anywhere. No JavaScript is evaluated from text, so a page with a
+## strict content policy works too: the global is JSON.parse bound to the
+## view's text.
+const _WEB_PLAYTEST_MARKER := "__RAVENSIGHT_PLAYTEST__"
+const _WEB_VIEW3D_GLOBAL := "__ravensightView3d"
+
+var _web_view_on: bool = false
+var _web_view_script: Script = null
+var _web_view_published: bool = false
+var _web_view_sent: String = ""
+
+func _start_web_view3d() -> void:
+	if _web_view_on or not playtest_control:
+		return
+	var path := _playtest_control_script_path()
+	if path.is_empty() or not ResourceLoader.exists(path) or not _web_page_marked():
+		return
+	_web_view_script = load(path)
+	if _web_view_script == null:
+		return
+	_web_view_on = true
+	# Every frame, paused or not, with or without an ingest key.
+	get_tree().process_frame.connect(_publish_web_view3d)
+
+## Once a frame on a marked page: the provider's view, published when it
+## changed. A provider cleared after one was published answers null.
+func _publish_web_view3d() -> void:
+	if not _web_view_on:
+		return
+	if not _playtest_view_provider.is_valid() and not _web_view_published:
+		return
+	var text := _web_view3d_text()
+	if _web_view_published and text == _web_view_sent:
+		return
+	if _web_publish_view3d(text):
+		_web_view_published = true
+		_web_view_sent = text
+
+## The text the page global answers now: the encoded view as JSON, or "".
+func _web_view3d_text() -> String:
+	if _web_view_script == null or not _playtest_view_provider.is_valid():
+		return ""
+	return str(_web_view_script.call("web_view_text", _playtest_view_provider))
+
+## Whether this page is a marked playtest. Replaced in tests.
+func _web_page_marked() -> bool:
+	if not _is_web() or not Engine.has_singleton("JavaScriptBridge"):
+		return false
+	return Engine.get_singleton("JavaScriptBridge").get_interface(_WEB_PLAYTEST_MARKER) is JavaScriptObject
+
+## Sets window.__ravensightView3d (not enumerable) to JSON.parse bound to the
+## text ("" answers null). Replaced in tests.
+func _web_publish_view3d(text: String) -> bool:
+	if not Engine.has_singleton("JavaScriptBridge"):
+		return false
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	var json = bridge.get_interface("JSON")
+	var object = bridge.get_interface("Object")
+	var window = bridge.get_interface("window")
+	if json == null or object == null or window == null:
+		return false
+	# A JavaScriptObject's own methods are called by name; call() would look on the Godot side.
+	var answer = json.parse.bind(json, "null" if text.is_empty() else text)
+	var descriptor = bridge.create_object("Object")
+	descriptor.value = answer
+	descriptor.configurable = true
+	object.defineProperty(window, _WEB_VIEW3D_GLOBAL, descriptor)
+	return true

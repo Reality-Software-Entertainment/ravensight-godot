@@ -56,6 +56,6 @@ jobs:
           mv ~/godot/Godot_v4.5-stable_linux.x86_64 ~/godot/godot
           chmod +x ~/godot/godot
       - name: Parse-check the SDK and the tests
-        run: bash check-gdscript.sh ~/godot/godot Ravensight.gd tests/fake_ravensight.gd tests/run.gd
+        run: bash check-gdscript.sh ~/godot/godot Ravensight.gd RavensightPlaytestControl.gd tests/fake_ravensight.gd tests/fake_control_sdk.gd tests/run.gd tests/playtest_control.gd
       - name: Behaviour tests
         run: bash tests/run.sh ~/godot/godot
