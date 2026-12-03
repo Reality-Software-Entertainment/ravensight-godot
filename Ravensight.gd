@@ -14,7 +14,7 @@
 extends Node
 
 ## The SDK version. Bumped with every tagged release.
-const VERSION := "0.8.0"
+const VERSION := "0.9.0"
 
 ## --- Signals -------------------------------------------------------------
 
